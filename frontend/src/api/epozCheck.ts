@@ -1,8 +1,8 @@
-import { api } from './client'
+import { api, downloadFile } from './client'
 
 // Проверка закупочного пакета по ЕПоЗ (backend/epoz/checks/api.py, право skill.epoz_check.use).
 
-export type CheckStatus = 'ok' | 'fail' | 'warn' | 'manual'
+export type CheckStatus = 'ok' | 'fail' | 'warn' | 'manual' | 'clarify' | 'insufficient' | 'not_required'
 
 export interface CheckConfig {
   ready: boolean
@@ -13,11 +13,18 @@ export interface CheckConfig {
   limits: { max_files: number; max_file_mb: number }
 }
 
+export interface CheckQuote {
+  file: string
+  file_id?: number
+  page: number | null
+  text: string
+}
+
 export interface CheckItem {
   label: string
   status: CheckStatus
   note?: string
-  quote?: { file: string; page: number | null; text: string }
+  quote?: CheckQuote
 }
 
 export interface CheckResult {
@@ -29,7 +36,7 @@ export interface CheckResult {
   status: CheckStatus | null
   summary: string
   items: CheckItem[]
-  quotes: { file: string; page: number | null; text: string }[]
+  quotes: CheckQuote[]
   epoz: { part: string; part_title: string; label: string; text: string }[]
   values: Record<string, unknown>
   model: string | null
@@ -62,7 +69,7 @@ export interface CheckRun {
   epoz: { edition_id: number | null; title: string | null }
   files: CheckFile[]
   results: CheckResult[]
-  counts: { ok: number; fail: number; warn: number; manual: number; pending: number }
+  counts: Record<CheckStatus | 'pending', number>
 }
 
 export const checkApi = {
@@ -74,5 +81,7 @@ export const checkApi = {
   },
   start: (form: FormData) => api<CheckRun>('/checks', { form }),
   current: () => api<{ run: CheckRun | null }>('/checks/current'),
+  download: (runId: number, fileId: number, filename: string) =>
+    downloadFile(`/checks/${runId}/files/${fileId}`, filename),
   clear: (id: number) => api<void>(`/checks/${id}`, { method: 'DELETE' }),
 }

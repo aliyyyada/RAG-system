@@ -5,7 +5,7 @@ import StateBlock from '@/components/StateBlock.vue'
 import AppDialog from '@/components/ui/AppDialog.vue'
 import FormError from '@/components/ui/FormError.vue'
 import { ApiError } from '@/api/client'
-import { checkApi, type CheckConfig, type CheckResult, type CheckRun, type CheckStatus } from '@/api/epozCheck'
+import { checkApi, type CheckConfig, type CheckQuote, type CheckResult, type CheckRun, type CheckStatus } from '@/api/epozCheck'
 import { formatDateTime } from '@/utils/format'
 
 // Проверка закупочного пакета по ЕПоЗ. Пользователь загружает файлы, у каждого видна роль
@@ -35,6 +35,9 @@ const STATUS = {
   fail: { cls: 'b-danger', text: 'Не соответствует', icon: '✕' },
   warn: { cls: 'b-warn', text: 'Требует внимания', icon: '!' },
   manual: { cls: 'b-info', text: 'Нужна ручная проверка', icon: '?' },
+  clarify: { cls: 'b-info', text: 'Запросить уточнение', icon: '?' },
+  insufficient: { cls: 'b-info', text: 'Недостаточно данных', icon: '?' },
+  not_required: { cls: 'b-neutral', text: 'Не требуется', icon: '–' },
   none: { cls: 'b-neutral', text: 'Ожидает', icon: '…' },
 } as const
 const st = (s: CheckStatus | null) => STATUS[s ?? 'none']
@@ -161,7 +164,7 @@ async function clear() {
 const blocks = computed(() => {
   const out: { block: number; title: string; items: CheckResult[] }[] = []
   for (const r of run.value?.results ?? []) {
-    if (onlyIssues.value && r.status === 'ok') continue
+    if (onlyIssues.value && (r.status === 'ok' || r.status === 'not_required')) continue
     let b = out.find((x) => x.block === r.block)
     if (!b) out.push((b = { block: r.block, title: r.block_title, items: [] }))
     b.items.push(r)
@@ -169,6 +172,15 @@ const blocks = computed(() => {
   return out
 })
 const toggle = (code: string) => (openCode.value = openCode.value === code ? null : code)
+async function downloadQuote(r: CheckRun, q: CheckQuote) {
+  if (q.file_id === undefined) return
+  try {
+    await checkApi.download(r.id, q.file_id, q.file)
+  } catch (e) {
+    downloadError.value = e instanceof Error ? e.message : 'Не удалось скачать файл'
+  }
+}
+const downloadError = ref<string | null>(null)
 const pageText = (p: number | null) => (p ? `, стр. ${p}` : '')
 </script>
 
@@ -267,11 +279,14 @@ const pageText = (p: number | null) => (p ? `, стр. ${p}` : '')
           </table>
           <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center">
             <button class="btn btn-primary" type="button" data-testid="check-open" :disabled="!run.results.some((r) => r.status)" @click="showResults = true">Показать результат</button>
-            <span v-if="run.counts.ok + run.counts.warn + run.counts.fail + run.counts.manual" class="small">
+            <span v-if="run.results.some((r) => r.status)" class="small">
               <span class="badge b-ok">{{ run.counts.ok }}</span> соответствует
               <span class="badge b-warn">{{ run.counts.warn }}</span> внимание
               <span class="badge b-danger">{{ run.counts.fail }}</span> не соответствует
               <span class="badge b-info">{{ run.counts.manual }}</span> вручную
+              <template v-for="s in (['clarify', 'insufficient', 'not_required'] as const)" :key="s">
+                <span v-if="run.counts[s]" class="badge" :class="st(s).cls">{{ run.counts[s] }} {{ st(s).text }}</span>
+              </template>
             </span>
             <span class="grow"></span>
             <button class="btn btn-secondary btn-sm" type="button" :disabled="busy" @click="clear">Очистить данные</button>
@@ -291,6 +306,9 @@ const pageText = (p: number | null) => (p ? `, стр. ${p}` : '')
           <span class="badge b-warn">{{ run.counts.warn }} требует внимания</span>
           <span class="badge b-danger">{{ run.counts.fail }} не соответствует</span>
           <span class="badge b-info">{{ run.counts.manual }} ручная проверка</span>
+          <template v-for="s in (['clarify', 'insufficient', 'not_required'] as const)" :key="s">
+            <span v-if="run.counts[s]" class="badge" :class="st(s).cls">{{ run.counts[s] }} {{ st(s).text }}</span>
+          </template>
           <label class="small" style="margin-left: auto"><input v-model="onlyIssues" type="checkbox" /> только замечания</label>
         </div>
         <section v-for="b in blocks" :key="b.block" style="margin-bottom: 14px">
@@ -302,12 +320,13 @@ const pageText = (p: number | null) => (p ? `, стр. ${p}` : '')
               <AppIcon name="down" />
             </button>
             <div v-if="openCode === r.code" class="crit-b">
+              <p v-if="downloadError" class="small" role="alert">{{ downloadError }}</p>
               <div v-for="(i, n) in r.items" :key="n" class="small" style="margin-bottom: 6px">
-                <span class="badge" :class="st(i.status).cls">{{ st(i.status).icon }}</span>
+                <span class="badge" :class="st(i.status).cls">{{ st(i.status).icon }} {{ st(i.status).text }}</span>
                 <b> {{ i.label }}</b><span v-if="i.note">: {{ i.note }}</span>
-                <div v-if="i.quote" class="muted" style="margin-left: 26px">«{{ i.quote.text }}» — {{ i.quote.file }}{{ pageText(i.quote.page) }}</div>
+                <div v-if="i.quote" class="muted" style="margin-left: 26px">«{{ i.quote.text }}» — <button v-if="i.quote.file_id !== undefined" type="button" class="btn btn-secondary" @click="downloadQuote(run, i.quote)">{{ i.quote.file }}</button><template v-else>{{ i.quote.file }}</template>{{ pageText(i.quote.page) }}</div>
               </div>
-              <div v-for="q in r.quotes" :key="q.text" class="small muted">«{{ q.text }}» — {{ q.file }}{{ pageText(q.page) }}</div>
+              <div v-for="q in r.quotes" :key="q.text" class="small muted">«{{ q.text }}» — <button v-if="q.file_id !== undefined" type="button" class="btn btn-secondary" @click="downloadQuote(run, q)">{{ q.file }}</button><template v-else>{{ q.file }}</template>{{ pageText(q.page) }}</div>
               <div v-if="r.epoz.length" class="epoz-box">
                 <div class="small"><b>Что говорит ЕПоЗ</b></div>
                 <div v-for="e in r.epoz" :key="e.part + e.label" class="small muted">

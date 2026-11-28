@@ -26,6 +26,7 @@ from app.db import get_sessionmaker
 from app.worker.queue import ClaimedJob
 from epoz.checks import runner, service
 from epoz.checks.roles import detect_role, guess_role
+from epoz.checks.rules import Res
 from tests.epoz.pack_factory import make_package
 from tests.epoz.test_epoz_stage1 import _activated
 from tests.epoz.test_okpd2 import make_okpd_xlsx
@@ -37,6 +38,29 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 # ----------------------------------------------------------------- без базы данных
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("clarify", "clarify"),
+        ("insufficient", "insufficient"),
+        ("not_required", "ok"),
+        ("fail", "fail"),
+    ],
+)
+def test_result_status_with_compliant_item(status: str, expected: str) -> None:
+    res = Res()
+    res.add("Проверенное условие", "ok")
+    res.add("Дополнительное условие", status, "Объяснение статуса")
+    assert res.finish("Соответствует").status == expected
+
+
+def test_all_items_not_required() -> None:
+    res = Res()
+    res.add("Условие", "not_required", "Условие неприменимо")
+    assert res.finish("Соответствует").status == "not_required"
+    assert res.summary == "Условие неприменимо"
 
 
 def test_guess_role_from_filenames() -> None:
@@ -296,12 +320,13 @@ async def test_payment_limit_from_appendix_and_group(
     )
     run = await _run(client, check_env["member"], files)
     assert _by_code(run)["5.1"]["status"] == "fail"
-    # Группа заказчика не задана: срок проверить нельзя — «ручная проверка», а не вердикт.
+    # Группа заказчика определяет применимость предельного срока.
     await client.put(
         "/api/admin/epoz/settings", json={"customer_group": None}, headers=check_env["admin"]
     )
     run = await _run(client, check_env["member"], files)
-    assert _by_code(run)["5.1"]["status"] == "manual"
+    assert _by_code(run)["5.1"]["status"] == "clarify"
+    assert run["counts"]["clarify"] == 1
 
 
 @pytest.mark.db
@@ -310,6 +335,13 @@ async def test_only_author_sees_check_and_package_is_hidden(
 ) -> None:
     run = await _run(client, check_env["member"], make_package(tmp_path / "pack"))
     rid = run["id"]
+    quote = _by_code(run)["5.1"]["items"][0]["quote"]
+    source_url = f"/api/checks/{rid}/files/{quote['file_id']}"
+    source = await client.get(source_url, headers=check_env["member"])
+    assert source.status_code == 200
+    assert source.content.startswith(b"PK")
+    assert source.headers["cache-control"] == "private, no-store"
+    assert (await client.get(source_url, headers=check_env["admin"])).status_code == 404
     # Чужую проверку не открыть: ни обычному пользователю, ни администратору, ни гостю.
     for headers in (check_env["admin"], check_env["outsider"], None):
         assert (await client.get(f"/api/checks/{rid}", headers=headers)).status_code in (

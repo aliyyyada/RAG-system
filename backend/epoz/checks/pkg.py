@@ -89,6 +89,7 @@ class FileData:
             pos = 0
         return {
             "file": self.name,
+            "file_id": self.id,
             "page": self.page_of(needle),
             "text": norm_ws(self.text[max(0, pos - 20) : pos + width]),
         }

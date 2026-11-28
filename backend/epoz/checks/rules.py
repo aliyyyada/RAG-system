@@ -5,7 +5,10 @@
     fail   — не соответствует;
     warn   — требует внимания (проверьте);
     manual — автоматически проверить нельзя (скан, нет данных, нужен внешний реестр).
-Итог критерия — самый тяжёлый статус его пунктов: fail > warn > manual > ok.
+    clarify — нужно установить применимость;
+    insufficient — требование применимо, но данных для проверки не хватает;
+    not_required — требование неприменимо.
+Итог критерия учитывает наиболее существенный статус его пунктов.
 
 Правила опираются на пункты ЕПоЗ (`epoz_refs` критерия): текст пункта берётся из базы по номеру
 и показывается рядом с результатом. Результат всегда рекомендательный: решает специалист.
@@ -33,7 +36,8 @@ from epoz.checks.textutil import fmt_money, md_tables, norm_ws, overlap, parse_r
 from epoz.models import CheckRun, EpozClause
 
 OK, FAIL, WARN, MANUAL = "ok", "fail", "warn", "manual"
-_RANK = {OK: 0, MANUAL: 1, WARN: 2, FAIL: 3}
+NOT_REQUIRED, INSUFFICIENT, CLARIFY = "not_required", "insufficient", "clarify"
+_RANK = {NOT_REQUIRED: 0, OK: 1, MANUAL: 2, INSUFFICIENT: 3, CLARIFY: 4, WARN: 5, FAIL: 6}
 UNIT_RE = re.compile(
     r"\d[\d\s]*(?:[.,]\d+)?\s*(?:мм|см|км|кг|мл|шт|квт|вт|гц|мпа|°c|°с|дн|мес|лет|мин|руб|%|м\b|г\b|т\b|л\b|в\b|а\b|ч\b)",
     re.I,
@@ -68,6 +72,10 @@ class Res:
         if not self.summary:
             if self.status == OK:
                 self.summary = ok_text
+            elif self.status in (CLARIFY, INSUFFICIENT, NOT_REQUIRED):
+                self.summary = " ".join(
+                    i.get("note") or i["label"] for i in self.items if i["status"] == self.status
+                )
             elif self.status == MANUAL:
                 # Нарушений нет, но кое-что автоматически проверить нельзя: говорим, что именно.
                 left = [i["label"] for i in self.items if i["status"] == MANUAL][:3]
@@ -764,7 +772,7 @@ async def rule_5_1(ctx: Ctx) -> Res:
         return res.finish("")
     pay = c.extracted.get("payment")
     if not pay:
-        res.add("Срок оплаты", WARN, "срок оплаты в днях в договоре не найден")
+        res.add("Срок оплаты", INSUFFICIENT, "срок оплаты в днях в договоре не извлечён")
         return res.finish("")
     days, kind = int(pay["days"]), pay["kind"]
     res.values["contract_payment"] = f"{days} {kind} дней"
@@ -794,7 +802,12 @@ async def rule_5_1(ctx: Ctx) -> Res:
             OK if cmp_days <= limit["days"] else FAIL,
             f"в договоре {days} {kind} дн., предельный срок по коду ОКПД2 {limit['code']}: {limit['days']} дн."
             + ("" if kind == "календарных" else " (рабочие дни пересчитаны в календарные ×7/5)"),
-            {"file": c.name, "page": c.page_of(pay["quote"][:40]), "text": pay["quote"][:200]},
+            {
+                "file": c.name,
+                "file_id": c.id,
+                "page": c.page_of(pay["quote"][:40]),
+                "text": pay["quote"][:200],
+            },
         )
     elif group == "I":
         clause = await ctx.find_clause("main", "Срок оплаты заказчиком I группы")
@@ -805,7 +818,12 @@ async def rule_5_1(ctx: Ctx) -> Res:
             "Срок оплаты по Положению",
             OK if cmp_days <= 7 else FAIL,
             f"в договоре {days} {kind} дн.; для заказчика I группы — не более 7 рабочих дней с приёмки (если закон не устанавливает иное)",
-            {"file": c.name, "page": c.page_of(pay["quote"][:40]), "text": pay["quote"][:200]},
+            {
+                "file": c.name,
+                "file_id": c.id,
+                "page": c.page_of(pay["quote"][:40]),
+                "text": pay["quote"][:200],
+            },
         )
     elif group == "II":
         res.add(
@@ -816,7 +834,7 @@ async def rule_5_1(ctx: Ctx) -> Res:
     else:
         res.add(
             "Срок оплаты",
-            MANUAL,
+            CLARIFY,
             "не задана группа заказчика (Администрирование → ЕПоЗ): без неё предельный срок оплаты не определить"
             + (f". Код ОКПД2 {code} в Приложении 14 не найден" if code else ""),
         )

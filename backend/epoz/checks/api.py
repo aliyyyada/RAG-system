@@ -9,11 +9,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -233,6 +236,22 @@ async def get_run(run_id: int, principal: CheckUser, session: SessionDep) -> dic
     data = await service.serialize_run(session, run)
     await session.commit()
     return data
+
+
+@router.get("/{run_id}/files/{file_id}")
+async def download_file(
+    run_id: int, file_id: int, principal: CheckUser, session: SessionDep, settings: SettingsDep
+) -> FileResponse:
+    run = await _own_run(session, principal, run_id)
+    file = await session.get(CheckFile, file_id)
+    if file is None or file.run_id != run.id or run.session_id != principal.session_id:
+        raise _err(404, "not_found", "Файл проверки не найден")
+    path = Path(file.path)
+    if path.parent != service.run_dir(settings, run.id) or not await asyncio.to_thread(
+        path.is_file
+    ):
+        raise _err(404, "not_found", "Файл проверки не найден")
+    return FileResponse(path, filename=file.name, headers={"Cache-Control": "private, no-store"})
 
 
 @router.delete("/{run_id}", status_code=status.HTTP_204_NO_CONTENT)

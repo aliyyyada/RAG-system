@@ -135,7 +135,16 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
         for r in await session.scalars(select(CheckResult).where(CheckResult.run_id == run.id))
     }
     out_results: list[dict[str, Any]] = []
-    counts = {"ok": 0, "fail": 0, "warn": 0, "manual": 0, "pending": 0}
+    counts = {
+        "ok": 0,
+        "fail": 0,
+        "warn": 0,
+        "manual": 0,
+        "clarify": 0,
+        "insufficient": 0,
+        "not_required": 0,
+        "pending": 0,
+    }
     for c in criteria:
         if not c.enabled:
             continue

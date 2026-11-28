@@ -158,7 +158,15 @@ async def handle_check_run(
         run = await s.get(CheckRun, run_id)
         if run is None:
             return
-        counts = {"ok": 0, "fail": 0, "warn": 0, "manual": 0}
+        counts = {
+            "ok": 0,
+            "fail": 0,
+            "warn": 0,
+            "manual": 0,
+            "clarify": 0,
+            "insufficient": 0,
+            "not_required": 0,
+        }
         for r in await s.scalars(select(CheckResult).where(CheckResult.run_id == run_id)):
             counts[r.status] = counts.get(r.status, 0) + 1
         run.summary = {**counts, "seconds": round(time.perf_counter() - t_start)}
