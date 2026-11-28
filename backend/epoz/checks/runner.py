@@ -1,4 +1,4 @@
-"""Задача worker'а `check_run`: разбор файлов пакета, данные из документов, 20 критериев.
+"""Задача worker'а `check_run`: разбор файлов пакета, данные из документов, проверка критериев.
 
 Прогресс пишется в `check_runs.progress` после каждого шага, результаты — по одному в
 `check_results`: интерфейс показывает итоги по мере готовности. Если пользователь вышел или
@@ -21,6 +21,8 @@ from app.worker import queue
 from app.worker.queue import ClaimedJob
 from epoz import loader
 from epoz.checks import pkg, service
+from epoz.checks.customer_data import PREFIX, criterion_number
+from epoz.checks.customer_rules import evaluate
 from epoz.checks.extract import extract_file
 from epoz.checks.roles import detect_role
 from epoz.checks.rules import RULES, Ctx, Res
@@ -73,7 +75,11 @@ async def handle_check_run(
                 select(CheckFile.id).where(CheckFile.run_id == run_id).order_by(CheckFile.ord)
             )
         )
-        criteria = [c for c in await service.ensure_criteria(s) if c.enabled]
+        criteria = [
+            c
+            for c in await service.ensure_criteria(s, (run.params or {}).get("profile"))
+            if c.enabled
+        ]
         group = (run.params or {}).get("customer_group")
         run.progress = {
             "stage": "parse",
@@ -121,11 +127,12 @@ async def handle_check_run(
                 return
             ctx = Ctx(session=s, settings=settings, run=run, files=files, customer_group=group)
             try:
-                res: Res = (
-                    await rule(ctx)
-                    if rule
-                    else Res("manual", "Для этого критерия ещё нет правила проверки")
-                )
+                if crit.code.startswith(PREFIX):
+                    res = await evaluate(ctx, criterion_number(crit.code))
+                elif rule:
+                    res = await rule(ctx)
+                else:
+                    res = Res("manual", "Для этого критерия ещё нет правила проверки")
             except Exception as exc:  # noqa: BLE001 — один критерий не должен ломать всю проверку
                 log.exception("проверка %s, критерий %s", run_id, crit.code)
                 res = Res(

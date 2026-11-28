@@ -48,7 +48,7 @@ const percent = computed(() => {
   if (!r) return 0
   if (r.status === 'done') return 100
   const files = r.files.length
-  const crit = r.progress.criteria_total ?? 20
+  const crit = r.progress.criteria_total ?? r.results.length
   const done = r.progress.stage === 'criteria' ? files + (r.progress.done ?? 0) : (r.progress.done ?? 0)
   return Math.min(99, Math.round((done / Math.max(1, files + crit)) * 100))
 })
@@ -59,7 +59,7 @@ const stageText = computed(() => {
   if (r.status === 'error') return 'Проверка не удалась'
   if (r.status === 'done') return 'Проверка завершена'
   return r.progress.stage === 'criteria'
-    ? `Проверяю критерии: ${r.progress.done ?? 0} из ${r.progress.criteria_total ?? 20}${r.progress.current ? ' · ' + r.progress.current : ''}`
+    ? `Проверяю критерии: ${r.progress.done ?? 0} из ${r.progress.criteria_total ?? r.results.length}${r.progress.current ? ' · ' + r.progress.current : ''}`
     : `Читаю файлы: ${r.progress.done ?? 0} из ${r.files.length} (сканы распознаются дольше)`
 })
 
@@ -171,7 +171,10 @@ const blocks = computed(() => {
   }
   return out
 })
-const toggle = (code: string) => (openCode.value = openCode.value === code ? null : code)
+const toggle = (code: string) => {
+  downloadError.value = null
+  openCode.value = openCode.value === code ? null : code
+}
 async function downloadQuote(r: CheckRun, q: CheckQuote) {
   if (q.file_id === undefined) return
   try {
@@ -181,7 +184,9 @@ async function downloadQuote(r: CheckRun, q: CheckQuote) {
   }
 }
 const downloadError = ref<string | null>(null)
-const pageText = (p: number | null) => (p ? `, стр. ${p}` : '')
+const locationText = (q: CheckQuote) =>
+  [q.page ? `стр. ${q.page}` : '', q.section, q.point ? `п. ${q.point}` : ''].filter(Boolean).join(', ')
+
 </script>
 
 <template>
@@ -295,7 +300,7 @@ const pageText = (p: number | null) => (p ? `, стр. ${p}` : '')
       </div>
     </template>
 
-    <AppDialog v-if="run" v-model:open="showResults" title="Результат проверки" description="Сводка по 20 критериям проверки пакета" wide>
+    <AppDialog v-if="run" v-model:open="showResults" title="Результат проверки" :description="`Пунктов проверки: ${run.results.length}`" wide>
       <div data-testid="check-result">
         <div class="small muted" style="margin-bottom: 8px">
           Проверено для заказчика {{ run.params.customer_group ? run.params.customer_group + ' группы' : '(группа не задана)' }}
@@ -321,12 +326,19 @@ const pageText = (p: number | null) => (p ? `, стр. ${p}` : '')
             </button>
             <div v-if="openCode === r.code" class="crit-b">
               <p v-if="downloadError" class="small" role="alert">{{ downloadError }}</p>
+              <p v-if="r.description" class="small"><b>Требование</b> {{ r.description }}</p>
+              <ul v-if="r.values.available_files" class="small">
+                <li v-for="f in r.values.available_files" :key="f.file_id">
+                  <button type="button" class="btn btn-secondary" @click="downloadQuote(run, { ...f, page: null, text: '' })">{{ f.file }}</button>
+                  {{ f.parse_status === 'done' ? 'прочитан' : 'не прочитан' }}
+                </li>
+              </ul>
               <div v-for="(i, n) in r.items" :key="n" class="small" style="margin-bottom: 6px">
                 <span class="badge" :class="st(i.status).cls">{{ st(i.status).icon }} {{ st(i.status).text }}</span>
                 <b> {{ i.label }}</b><span v-if="i.note">: {{ i.note }}</span>
-                <div v-if="i.quote" class="muted" style="margin-left: 26px">«{{ i.quote.text }}» — <button v-if="i.quote.file_id !== undefined" type="button" class="btn btn-secondary" @click="downloadQuote(run, i.quote)">{{ i.quote.file }}</button><template v-else>{{ i.quote.file }}</template>{{ pageText(i.quote.page) }}</div>
+                <div v-if="i.quote" class="muted" style="margin-left: 26px"><template v-if="i.quote.text">«{{ i.quote.text }}» — </template> <button v-if="i.quote.file_id !== undefined" type="button" class="btn btn-secondary" @click="downloadQuote(run, i.quote)">{{ i.quote.file }}</button><template v-else>{{ i.quote.file }}</template><span v-if="locationText(i.quote)">, {{ locationText(i.quote) }}</span></div>
               </div>
-              <div v-for="q in r.quotes" :key="q.text" class="small muted">«{{ q.text }}» — <button v-if="q.file_id !== undefined" type="button" class="btn btn-secondary" @click="downloadQuote(run, q)">{{ q.file }}</button><template v-else>{{ q.file }}</template>{{ pageText(q.page) }}</div>
+              <div v-for="(q, n) in r.quotes" :key="n" class="small muted"><template v-if="q.text">«{{ q.text }}» — </template> <button v-if="q.file_id !== undefined" type="button" class="btn btn-secondary" @click="downloadQuote(run, q)">{{ q.file }}</button><template v-else>{{ q.file }}</template><span v-if="locationText(q)">, {{ locationText(q) }}</span></div>
               <div v-if="r.epoz.length" class="epoz-box">
                 <div class="small"><b>Что говорит ЕПоЗ</b></div>
                 <div v-for="e in r.epoz" :key="e.part + e.label" class="small muted">

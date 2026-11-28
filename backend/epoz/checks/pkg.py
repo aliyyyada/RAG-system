@@ -45,6 +45,8 @@ class ChunkRef:
     ord: int
     text: str
     page: int | None
+    section: str | None = None
+    point: str | None = None
 
 
 @dataclass
@@ -82,16 +84,21 @@ class FileData:
         return None
 
     def quote(self, needle: str, width: int = 170) -> dict[str, Any]:
-        """Цитата вокруг `needle` с файлом и страницей (если она известна)."""
-        low = self.text.lower()
-        pos = low.find(norm_ws(needle).lower()[:60])
-        if pos < 0:
-            pos = 0
+        """Цитата из текста с доступной страницей, разделом и пунктом."""
+        content = norm_ws(self.text)
+        query = norm_ws(needle).casefold()[:60]
+        pos = content.casefold().find(query) if query else -1
+        chunk = next(
+            (c for c in self.chunks if query and query in norm_ws(c.text).casefold()),
+            None,
+        )
         return {
             "file": self.name,
             "file_id": self.id,
-            "page": self.page_of(needle),
-            "text": norm_ws(self.text[max(0, pos - 20) : pos + width]),
+            "page": chunk.page if chunk else None,
+            "section": chunk.section if chunk else None,
+            "point": chunk.point if chunk else None,
+            "text": content[max(0, pos - 20) : pos + width] if pos >= 0 else "",
         }
 
 
@@ -201,7 +208,9 @@ async def load_files(session: AsyncSession, run: CheckRun) -> list[FileData]:
                     select(Chunk).where(Chunk.document_id == cf.document_id).order_by(Chunk.ord)
                 )
             )
-            fd.chunks = [ChunkRef(c.id, c.ord, c.text, c.page_from) for c in chunks]
+            fd.chunks = [
+                ChunkRef(c.id, c.ord, c.text, c.page_from, c.section, c.point) for c in chunks
+            ]
             # Полный распознанный текст файла: в нём есть заголовки («Коммерческое предложение № 1»),
             # которые в текст фрагментов не входят (они хранятся как «раздел» фрагмента).
             full = await session.scalar(

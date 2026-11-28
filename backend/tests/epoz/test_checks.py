@@ -24,7 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.config import get_settings
 from app.db import get_sessionmaker
 from app.worker.queue import ClaimedJob
-from epoz.checks import runner, service
+from epoz.checks import api, runner, service
+from epoz.checks.customer_data import PROFILE, REQUIREMENTS
 from epoz.checks.roles import detect_role, guess_role
 from epoz.checks.rules import Res
 from tests.epoz.pack_factory import make_package
@@ -145,7 +146,11 @@ def test_role_by_title_beats_body_mentions() -> None:
 
 @pytest.fixture
 async def check_env(
-    client: httpx.AsyncClient, epoz_env: dict[str, Any], engine: AsyncEngine, tmp_path: Path
+    client: httpx.AsyncClient,
+    epoz_env: dict[str, Any],
+    engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> dict[str, Any]:
     """Действующий ЕПоЗ, справочник ОКПД2, группа заказчика I; право на проверку у T-0001 и T-0003."""
     await _activated(client, epoz_env, tmp_path)
@@ -177,6 +182,7 @@ async def check_env(
             ),
             {"r": rid},
         )
+    monkeypatch.setattr(api, "PROFILE", None)
     return epoz_env
 
 
@@ -502,3 +508,118 @@ async def test_idle_and_dead_session_cleanup(
     async with get_sessionmaker()() as s, s.begin():
         assert await service.cleanup_expired(s, settings) == 1
     assert not service.run_dir(settings, rid2).exists()
+
+
+@pytest.mark.db
+async def test_customer_catalog_and_missing_declared_competition(
+    client: httpx.AsyncClient,
+    check_env: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from docx import Document
+
+    monkeypatch.setattr(api, "PROFILE", PROFILE)
+    cfg = (await client.get("/api/checks/config", headers=check_env["member"])).json()
+    assert [criterion["code"] for criterion in cfg["criteria"]] == list(REQUIREMENTS)
+
+    note = tmp_path / "Пояснительная записка.docx"
+    doc = Document()
+    doc.add_paragraph("Пояснительная записка")
+    doc.add_paragraph("2. Обоснование выбора поставщика: минимальная цена.")
+    doc.add_paragraph("3. Закупка осуществляется в целях: не ГОЗ.")
+    doc.add_paragraph("Приложения: Конкурентный лист к заявке № 10 от 02.11.2026.")
+    doc.save(note)
+    run = await _run(client, check_env["member"], {note.name: note}, winner=None)
+    assert set(_by_code(run)) == set(REQUIREMENTS)
+    result = _by_code(run)["7.3"]
+    assert result["status"] == "fail"
+    assert "Конкурентный лист к заявке" in result["quotes"][0]["text"]
+    assert result["quotes"][0]["file_id"] == run["files"][0]["id"]
+    assert result["values"]["available_files"][0]["file"] == note.name
+    assert _by_code(run)["4.2"]["status"] == "not_required"
+    assert _by_code(run)["2.2"]["status"] == "clarify"
+    assert _by_code(run)["3.1"]["status"] == "insufficient"
+
+
+@pytest.mark.db
+async def test_customer_competition_can_be_embedded(
+    client: httpx.AsyncClient,
+    check_env: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from docx import Document
+
+    monkeypatch.setattr(api, "PROFILE", PROFILE)
+    note = tmp_path / "Пояснительная записка.docx"
+    doc = Document()
+    doc.add_paragraph("Пояснительная записка")
+    doc.add_paragraph("Приложения: Конкурентный лист к заявке № 10.")
+    doc.add_paragraph("Конкурентный лист к заявке № 10 от 02.11.2026")
+    doc.save(note)
+    run = await _run(client, check_env["member"], {note.name: note}, winner=None)
+    result = _by_code(run)["7.3"]
+    assert result["status"] == "insufficient"
+    assert result["items"][0]["status"] == "ok"
+    assert result["items"][0]["quote"]["file"] == note.name
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(("grams", "status"), [("1500", "ok"), ("1700", "fail")])
+async def test_customer_compares_linked_quantities_in_compatible_units(
+    client: httpx.AsyncClient,
+    check_env: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    grams: str,
+    status: str,
+) -> None:
+    from docx import Document
+
+    monkeypatch.setattr(api, "PROFILE", PROFILE)
+    note = tmp_path / "Основные условия закупки.docx"
+    doc = Document()
+    doc.add_paragraph("Основные условия закупки")
+    table = doc.add_table(rows=3, cols=2)
+    for row, values in zip(
+        table.rows,
+        [
+            ("Позиция", "Значение"),
+            ("Предмет договора", "Поставка пудры"),
+            ("Объём закупаемой продукции", "1,5 (полтора) кг"),
+        ],
+        strict=True,
+    ):
+        for cell, value in zip(row.cells, values, strict=True):
+            cell.text = value
+    doc.save(note)
+
+    contract = tmp_path / "Договор.docx"
+    doc = Document()
+    doc.add_paragraph("Договор поставки №1")
+    table = doc.add_table(rows=2, cols=4)
+    for row, values in zip(
+        table.rows,
+        [("№", "Наименование продукции", "Ед. изм.", "Количество"), ("1", "Пудра", "г", "1000")],
+        strict=True,
+    ):
+        for cell, value in zip(row.cells, values, strict=True):
+            cell.text = value
+    doc.add_paragraph("Продолжение спецификации")
+    table = doc.add_table(rows=1, cols=4)
+    for cell, value in zip(
+        table.rows[0].cells, ("2", "Пудра", "г", str(int(grams) - 1000)), strict=True
+    ):
+        cell.text = value
+    doc.save(contract)
+    run = await _run(
+        client, check_env["member"], {note.name: note, contract.name: contract}, winner=None
+    )
+    result = _by_code(run)["7.1"]
+    quantity = next(i for i in result["items"] if i["label"] == "Сопоставление объёмов")
+    assert quantity["status"] == status
+    if status == "fail":
+        assert result["status"] == "fail"
+        assert "1.7 кг" in quantity["note"]
+        assert {q["file"] for q in result["quotes"]} == {note.name, contract.name}

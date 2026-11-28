@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -22,6 +23,7 @@ from app.core.flags import get_flag
 from app.models import AuthSession
 from epoz import loader
 from epoz.checks.criteria_data import CRITERIA
+from epoz.checks.customer_data import CUSTOMER_CRITERIA, PREFIX, PROFILE, criterion_number
 from epoz.checks.roles import ROLES
 from epoz.models import CheckCriterion, CheckFile, CheckResult, CheckRun
 
@@ -30,18 +32,24 @@ def run_dir(settings: Settings, run_id: int) -> Path:
     return Path(settings.documents_dir) / "checks" / str(run_id)
 
 
-async def ensure_criteria(session: AsyncSession) -> list[CheckCriterion]:
-    """Список критериев в БД: добавляет недостающие из `criteria_data` (идемпотентно)."""
-    rows = list(await session.scalars(select(CheckCriterion).order_by(CheckCriterion.ord)))
+async def ensure_criteria(session: AsyncSession, profile: str | None) -> list[CheckCriterion]:
+    customer = profile == PROFILE
+    catalog = CUSTOMER_CRITERIA if customer else CRITERIA
+    select_criteria = select(CheckCriterion).order_by(CheckCriterion.ord)
+    prefixed = CheckCriterion.code.startswith(PREFIX)
+    select_criteria = select_criteria.where(prefixed if customer else ~prefixed)
+    rows = list(await session.scalars(select_criteria))
     have = {r.code for r in rows}
-    added = False
-    for i, c in enumerate(CRITERIA):
-        if c["code"] not in have:
-            session.add(CheckCriterion(ord=i, **c))
-            added = True
-    if added:
-        await session.flush()
-        rows = list(await session.scalars(select(CheckCriterion).order_by(CheckCriterion.ord)))
+    missing = [
+        {"ord": i, **criterion}
+        for i, criterion in enumerate(catalog)
+        if criterion["code"] not in have
+    ]
+    if missing:
+        await session.execute(
+            insert(CheckCriterion).values(missing).on_conflict_do_nothing(index_elements=["code"])
+        )
+        rows = list(await session.scalars(select_criteria))
     return rows
 
 
@@ -124,7 +132,7 @@ def _file_summary(cf: CheckFile) -> dict[str, Any]:
 
 
 async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
-    criteria = await ensure_criteria(session)
+    criteria = await ensure_criteria(session, (run.params or {}).get("profile"))
     files = list(
         await session.scalars(
             select(CheckFile).where(CheckFile.run_id == run.id).order_by(CheckFile.ord)
@@ -153,7 +161,7 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
         d = (r.details or {}) if r else {}
         out_results.append(
             {
-                "code": c.code,
+                "code": criterion_number(c.code),
                 "block": c.block,
                 "block_title": c.block_title,
                 "title": c.title,

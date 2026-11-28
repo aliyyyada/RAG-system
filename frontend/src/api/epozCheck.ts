@@ -17,6 +17,8 @@ export interface CheckQuote {
   file: string
   file_id?: number
   page: number | null
+  section?: string | null
+  point?: string | null
   text: string
 }
 
@@ -38,7 +40,7 @@ export interface CheckResult {
   items: CheckItem[]
   quotes: CheckQuote[]
   epoz: { part: string; part_title: string; label: string; text: string }[]
-  values: Record<string, unknown>
+  values: Record<string, unknown> & { available_files?: { file: string; file_id: number; parse_status: string }[] }
   model: string | null
   ms: number | null
 }

@@ -30,6 +30,7 @@ from app.ingest.files import EXTENSIONS, detect_type
 from app.models import Document
 from epoz import loader
 from epoz.checks import runner, service
+from epoz.checks.customer_data import PROFILE, criterion_number
 from epoz.checks.roles import ROLES, guess_role
 from epoz.models import CheckFile, CheckRun, EpozPart
 
@@ -78,14 +79,19 @@ async def config(
     principal: CheckUser, session: SessionDep, settings: SettingsDep
 ) -> dict[str, Any]:
     ready, reason = await _epoz_state(session, principal, settings)
-    criteria = await service.ensure_criteria(session)
+    criteria = await service.ensure_criteria(session, PROFILE)
     await session.commit()
     return {
         "ready": ready,
         "reason": reason,
         "roles": [{"key": k, "label": v} for k, v in ROLES.items()],
         "criteria": [
-            {"code": c.code, "block": c.block, "block_title": c.block_title, "title": c.title}
+            {
+                "code": criterion_number(c.code),
+                "block": c.block,
+                "block_title": c.block_title,
+                "title": c.title,
+            }
             for c in criteria
             if c.enabled
         ],
@@ -144,7 +150,7 @@ async def start_check(
         user_id=user.id,
         session_id=principal.session_id,
         status="queued",
-        params={"customer_group": await service.customer_group(session)},
+        params={"customer_group": await service.customer_group(session), "profile": PROFILE},
         epoz_edition_id=(await loader.get_active(session)).id,  # type: ignore[union-attr]
     )
     session.add(run)

@@ -113,7 +113,9 @@ class Ctx:
         """Пункты ЕПоЗ по номеру: заголовок и начало текста."""
         out: list[dict[str, Any]] = []
         for part, label in refs:
-            rows = await loader.get_clauses(self.session, part, label)
+            rows = await loader.get_clauses(
+                self.session, part, label, edition_id=self.run.epoz_edition_id
+            )
             if not rows:
                 continue
             text = " ".join(norm_ws(r.text) for r in rows[:6])

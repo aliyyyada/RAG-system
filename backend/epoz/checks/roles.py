@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import re
+from unicodedata import normalize
 
 ROLES: dict[str, str] = {
     "contract": "Договорной документ",
     "tz": "Техническое задание",
-    "note": "Сопроводительная записка к заявке",
+    "note": "Пояснительная или сопроводительная записка",
+    "conditions": "Основные условия закупки",
+    "competition": "Конкурентный лист",
     "nmc": "Расчёт НМЦ",
     "request": "Запрос КП",
     "kp": "Коммерческое предложение",
@@ -16,6 +19,8 @@ ROLES: dict[str, str] = {
 
 # Порядок важен: «Запрос КП» должен определиться раньше, чем «КП».
 _NAME_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("conditions", re.compile(r"основные условия закупки", re.I)),
+    ("competition", re.compile(r"конкурентн\w+ лист", re.I)),
     ("request", re.compile(r"запрос", re.I)),
     ("note", re.compile(r"сопроводит|записк", re.I)),
     ("nmc", re.compile(r"нмц|начальн\w+ \(?максимальн", re.I)),
@@ -26,6 +31,8 @@ _NAME_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # Признаки по содержимому (начало документа): (роль, шаблон, вес)
 _TEXT_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    ("competition", re.compile(r"конкурентный лист и заключение|^конкурентный лист", re.I), 4),
+    ("conditions", re.compile(r"^основные условия закупки", re.I), 4),
     ("tz", re.compile(r"техническое задание", re.I), 3),
     (
         "contract",
@@ -50,13 +57,17 @@ _TEXT_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
         ),
         3,
     ),
-    ("note", re.compile(r"сопроводительная записка|заявк\w+ на приобретение", re.I), 3),
+    (
+        "note",
+        re.compile(r"(?:сопроводительная|пояснительная) записка|заявк\w+ на приобретение", re.I),
+        3,
+    ),
 )
 
 
 def guess_role(filename: str) -> str:
     """Роль по имени файла: «6. Коммерческое предложение №1.pdf» → kp."""
-    name = re.sub(r"\.[a-z0-9]{2,4}$", "", filename.strip(), flags=re.I)
+    name = re.sub(r"\.[a-z0-9]{2,4}$", "", normalize("NFC", filename.strip()), flags=re.I)
     for role, pat in _NAME_RULES:
         if pat.search(name):
             return role
