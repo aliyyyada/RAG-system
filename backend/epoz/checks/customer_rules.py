@@ -183,7 +183,7 @@ def _ordinal(row: list[str]) -> int | None:
     return None
 
 
-def _columns(file: FileData | None, patterns: tuple[str, ...]):
+def _column_rows(file: FileData | None, patterns: tuple[str, ...]):
     if file is None:
         return
     indices: tuple[int, ...] = ()
@@ -218,26 +218,26 @@ def _columns(file: FileData | None, patterns: tuple[str, ...]):
             if max(indices) < len(row):
                 cells = tuple(row[i] for i in indices)
                 if all(cells):
-                    yield cells
+                    yield row, cells
 
 
-def _row_evidence(res: Res, file: FileData, cells: tuple[str, ...]) -> dict[str, Any]:
-    row = next(
-        (row for table in file.tables for row in table if all(cell in row for cell in cells)), None
-    )
-    return (
-        _evidence(res, file, " | ".join(cells))
-        if row is None
-        else _evidence(res, file, "| " + " | ".join(row) + " |", width=1000)
-    )
+def _columns(file: FileData | None, patterns: tuple[str, ...]):
+    for _, cells in _column_rows(file, patterns):
+        yield cells
 
 
-def _contract_quantities(contract: FileData | None) -> list[tuple[str, tuple[Decimal, str]]]:
+def _row_evidence(res: Res, file: FileData, row: list[str]) -> dict[str, Any]:
+    return _evidence(res, file, "| " + " | ".join(row) + " |", width=1000)
+
+
+def _contract_quantities(
+    contract: FileData | None,
+) -> list[tuple[list[str], tuple[Decimal, str]]]:
     values = []
-    for row in _columns(contract, (r"^ед\.?изм", r"кол-?во|количеств")):
-        quantity = _quantity(row[1], row[0])
+    for row, (unit, value) in _column_rows(contract, (r"^ед\.?изм", r"кол-?во|количеств")):
+        quantity = _quantity(value, unit)
         if quantity is not None:
-            values.append((" | ".join(row), quantity))
+            values.append((row, quantity))
     return values
 
 
@@ -263,8 +263,8 @@ def _compare_quantity(
         return
     total = sum(q[0] for _, q in rows)
     _evidence(res, conditions, source[0])
-    for text, _ in rows:
-        _row_evidence(res, contract, tuple(text.split(" | ")))
+    for row, _ in rows:
+        _row_evidence(res, contract, row)
     status = (
         OK
         if total == expected[0]
@@ -355,7 +355,7 @@ def _contract_kind(contract: FileData | None) -> tuple[str, str] | None:
 def _arithmetic(res: Res, competition: FileData | None) -> None:
     columns = (r"кол-?во|количеств", r"^нмц\(", r"^общаястоимость")
     rows = 0
-    for cells in _columns(competition, columns):
+    for row, cells in _column_rows(competition, columns):
         qty, price, total = (parse_ru_number(s) for s in cells)
         if qty is None or price is None or total is None or competition is None:
             continue
@@ -373,7 +373,7 @@ def _arithmetic(res: Res, competition: FileData | None) -> None:
             f"Стоимость строки {rows}",
             status,
             f"{qty} × {price} = {expected}; в листе {total}; расхождение {diff}.",
-            _row_evidence(res, competition, cells),
+            _row_evidence(res, competition, row),
         )
     res.add(
         "Полнота расчёта",
@@ -458,7 +458,7 @@ def _ens(
     )
     if code == "2.2":
         return
-    values = list(_columns(contract, (r"^коденс", r"наименование.*енс")))
+    values = list(_column_rows(contract, (r"^коденс", r"наименование.*енс")))
     if not contract or not values:
         res.add(
             "Код и наименование ЕНС",
@@ -466,7 +466,7 @@ def _ens(
             "Не извлечены заполненные столбцы кода и наименования ЕНС из спецификации.",
         )
         return
-    for ens_code, name in values:
+    for row, (ens_code, name) in values:
         absent = bool(
             _match(r"^отсутствует$|^нет$|^[-—]$", ens_code)
             or _match(r"^отсутствует$|^нет$|^[-—]$", name)
@@ -475,10 +475,12 @@ def _ens(
         if absent and not contract.scanned and code == "2.3":
             status = FAIL
         res.add(
-            "Код и наименование ЕНС",
+            f"Код и наименование ЕНС, позиция {_ordinal(row)}"
+            if _ordinal(row) is not None
+            else "Код и наименование ЕНС",
             status,
             f"Код: {ens_code}, наименование: {name}.",
-            _evidence(res, contract, ens_code) if ens_code else None,
+            _row_evidence(res, contract, row),
         )
     if code == "2.4":
         res.add(
