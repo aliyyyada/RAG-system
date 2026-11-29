@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
 from epoz.checks.extract import payment_days
 from epoz.checks.pkg import FileData
 from epoz.checks.rules import CLARIFY, FAIL, INSUFFICIENT, NOT_REQUIRED, OK, Ctx, Res
-from epoz.checks.textutil import INN_RE, norm_ws, parse_ru_number, sq
+from epoz.checks.textutil import INN_RE, KPP_RE, md_tables, norm_ws, parse_ru_number, sq
 
 NOTE = r"пояснительная\s+записка"
 CONDITIONS = r"^основные\s+условия\s+закупки\s*$"
@@ -93,6 +94,85 @@ def _conditions_result(
         res.add(label, status, value, _evidence(res, conditions, heading))
 
 
+SUPPLIER = re.compile(
+    r"(?:заключени[яеи] договора.{1,300}?\s+с|поставщика.{0,100}?:)\s*"
+    r'(?:ООО|АО|ПАО|ИП)\s*(?:[А-Яа-я]{1,12}\s+){0,3}["«“]([^"»”]+)["»”]'
+    r"[^;]{0,70}?ИНН\s*[:№]?\s*(\d{10}|\d{12})\b",
+    re.I,
+)
+REGISTRY = r"^.*(?:выписка из (?:егрюл|единого государственного реестра юридических лиц)|(?:выгрузка|выписка|карточка контрагента).*АС ФЗД).*$"
+ORG_FIELDS = {
+    "ИНН": INN_RE,
+    "КПП": KPP_RE,
+    "ОГРН": re.compile(r"\bОГРН\s*[:№]?\s*(\d{13})\b", re.I),
+    "Адрес": re.compile(r"(?:адрес места нахождения|юридический адрес)\s*:\s*([^;\n]+)", re.I),
+}
+
+
+def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
+    sources = [f for f in ctx.files if f.ok and f.id != note.id and _match(REGISTRY, f.text[:4000])]
+    if not sources:
+        status = INSUFFICIENT if any(not f.ok for f in ctx.files) else NOT_REQUIRED
+        res.add(
+            "Реквизиты поставщика",
+            status,
+            "В читаемых файлах не найдена выписка ЕГРЮЛ или выгрузка АС ФЗД. Инструкция предусматривает сверку при наличии сведений.",
+        )
+        return
+    supplier = SUPPLIER.search(norm_ws(note.text))
+    if not supplier:
+        res.add(
+            "Реквизиты поставщика",
+            INSUFFICIENT,
+            "Из записки не извлечены имя и ИНН выбранного поставщика.",
+        )
+        return
+    company, inn = supplier.groups()
+    _evidence(res, note, supplier.group(0))
+    note_block = re.split(
+        r"как с единственным поставщиком|обоснование закупки",
+        norm_ws(note.text)[supplier.start() :],
+        maxsplit=1,
+        flags=re.I,
+    )[0]
+    for source in sources:
+        inns = {m.group(1) for m in INN_RE.finditer(source.text)}
+        name_matches = bool(_named_quotes(source, company))
+        ogrn = ORG_FIELDS["ОГРН"].search(note_block)
+        source_ogrns = {m.group(1) for m in ORG_FIELDS["ОГРН"].finditer(source.text)}
+        if len(inns) != 1 or not (
+            inn in inns or (name_matches and ogrn and source_ogrns == {ogrn[1]})
+        ):
+            res.add(
+                "Реквизиты поставщика",
+                INSUFFICIENT,
+                f"Не удалось однозначно связать документ «{source.name}» с поставщиком из записки.",
+            )
+            continue
+        for label, pattern in ORG_FIELDS.items():
+            a = {norm_ws(m[1]) for m in pattern.finditer(note_block)}
+            b = {norm_ws(m[1]) for m in pattern.finditer(source.text)}
+            if len(a) != 1 or len(b) != 1:
+                res.add(
+                    label,
+                    INSUFFICIENT,
+                    f"Нет однозначного значения поля в записке или в документе «{source.name}».",
+                )
+                continue
+            left, right = next(iter(a)), next(iter(b))
+            _evidence(res, note, left)
+            quote = _evidence(res, source, right)
+            same = sq(left) == sq(right)
+            status = (
+                OK
+                if same
+                else INSUFFICIENT
+                if label == "Адрес" or note.scanned or source.scanned
+                else FAIL
+            )
+            res.add(label, status, f"Записка: {left}. {source.name}: {right}.", quote)
+
+
 def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileData | None) -> None:
     if note is None:
         _missing(
@@ -120,11 +200,7 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
             m.group(1) if m else "Поле не извлечено.",
             _evidence(res, note, m.group(0)) if m else None,
         )
-    res.add(
-        "Реквизиты поставщика",
-        INSUFFICIENT,
-        "Для сверки ИНН, КПП, ОГРН и адреса нужен источник АС ФЗД или ЕГРЮЛ.",
-    )
+    _registry(ctx, res, note)
     _competition_result(ctx, res, note, competition)
     res.add(
         "Даты и номера приложений",
@@ -183,7 +259,7 @@ def _ordinal(row: list[str]) -> int | None:
     return None
 
 
-def _column_rows(file: FileData | None, patterns: tuple[str, ...]):
+def _column_rows(file: FileData | None, patterns: tuple[str, ...], *, allow_partial: bool = False):
     if file is None:
         return
     indices: tuple[int, ...] = ()
@@ -217,7 +293,7 @@ def _column_rows(file: FileData | None, patterns: tuple[str, ...]):
                 last = number
             if max(indices) < len(row):
                 cells = tuple(row[i] for i in indices)
-                if all(cells):
+                if allow_partial or all(cells):
                     yield row, cells
 
 
@@ -355,10 +431,20 @@ def _contract_kind(contract: FileData | None) -> tuple[str, str] | None:
 def _arithmetic(res: Res, competition: FileData | None) -> None:
     columns = (r"кол-?во|количеств", r"^нмц\(", r"^общаястоимость")
     rows = 0
-    for row, cells in _column_rows(competition, columns):
+    numbered: dict[int, Decimal] = {}
+    totals: list[tuple[list[str], Decimal]] = []
+    for row, cells in _column_rows(competition, columns, allow_partial=True):
         qty, price, total = (parse_ru_number(s) for s in cells)
-        if qty is None or price is None or total is None or competition is None:
+        if competition is None:
             continue
+        if total is not None and any(_match(r"^итого\s*:?$", cell.strip()) for cell in row):
+            totals.append((row, total))
+            continue
+        if qty is None or price is None or total is None:
+            continue
+        position = _ordinal(row)
+        if position is not None:
+            numbered[position] = total
         rows += 1
         expected = qty * price
         diff = total - expected
@@ -374,6 +460,31 @@ def _arithmetic(res: Res, competition: FileData | None) -> None:
             status,
             f"{qty} × {price} = {expected}; в листе {total}; расхождение {diff}.",
             _row_evidence(res, competition, row),
+        )
+    if (
+        competition
+        and len(totals) == 1
+        and len(numbered) == rows
+        and set(numbered) == set(range(1, rows + 1))
+        and rows
+    ):
+        row, stated = totals[0]
+        calculated = sum(numbered.values(), Decimal(0))
+        status = OK if calculated == stated else INSUFFICIENT
+        for source_row, _ in _column_rows(competition, columns):
+            if _ordinal(source_row) in numbered:
+                _row_evidence(res, competition, source_row)
+        res.add(
+            "Сумма строк конкурентного листа",
+            status,
+            f"Сумма стоимостей {rows} строк: {calculated}; указанный итог: {stated}; разница: {stated - calculated}. При расхождении проверьте учёт доставки и иных начислений.",
+            _row_evidence(res, competition, row),
+        )
+    else:
+        res.add(
+            "Сумма строк конкурентного листа",
+            INSUFFICIENT,
+            "Не извлечены полный ряд нумерованных позиций и единственный итог из колонки общей стоимости.",
         )
     res.add(
         "Полнота расчёта",
@@ -429,6 +540,7 @@ def _reference(res: Res, title: str, label: str, text: str) -> None:
 
 
 def _ens(
+    ctx: Ctx,
     res: Res,
     code: str,
     note: FileData | None,
@@ -483,10 +595,113 @@ def _ens(
             _row_evidence(res, contract, row),
         )
     if code == "2.4":
+        verified = False
+        for row, (ens_code, name) in values:
+            if _match(r"^\d{4,}$", ens_code) and not _match(r"^отсутствует$|^нет$|^[-—]$", name):
+                verified = True
+                _ens_card(ctx, res, contract, row, ens_code, name)
+        if not verified:
+            res.add(
+                "Сопоставление с ЕНС",
+                INSUFFICIENT,
+                "Нет позиций с подтверждённым кодом и наименованием ЕНС.",
+            )
+
+
+def _ens_card(
+    ctx: Ctx, res: Res, contract: FileData, row: list[str], ens_code: str, name: str
+) -> None:
+    cards = [
+        f
+        for f in ctx.files
+        if f.ok
+        and f.id != contract.id
+        and _match(r"^.*(?:карточка.*(?:ЕНС|номенклатуры)|выгрузка.*ЕНС).*$", f.text[:2500])
+        and _match(rf"код\s+ЕНС\s*[:№]?\s*{re.escape(ens_code)}\b", f.text)
+    ]
+    if len(cards) != 1:
         res.add(
-            "Сопоставление с ЕНС",
+            "Карточка ЕНС",
             INSUFFICIENT,
-            "Нужны карточки ЕНС из АС ФЗД и акт альтернативных единиц для сверки всех полей.",
+            f"Для позиции с кодом {ens_code} нужна однозначно связанная карточка ЕНС.",
+        )
+        return
+    card = cards[0]
+    _row_evidence(res, contract, row)
+    res.add("2.4.1 Код ЕНС", OK, ens_code, _evidence(res, card, ens_code))
+    card_name = _match(r"^наименование(?: номенклатуры)?\s*:\s*([^\n]+)", card.text)
+    if card_name:
+        res.add(
+            "2.4.2 Наименование ЕНС",
+            OK if sq(card_name[1]) == sq(name) else INSUFFICIENT,
+            f"Договор: {name}. Карточка: {card_name[1]}.",
+            _evidence(res, card, card_name[0]),
+        )
+    else:
+        res.add(
+            "2.4.2 Наименование ЕНС",
+            INSUFFICIENT,
+            "В карточке не извлечено явное поле наименования.",
+        )
+    units = {
+        cells[1]
+        for candidate, cells in _column_rows(contract, (r"^коденс", r"^ед\.?изм"))
+        if candidate == row
+    }
+    card_unit = _match(r"^(?:базовая )?единица измерения\s*:\s*([^\n]+)", card.text)
+    if card_unit and len(units) == 1:
+        unit = next(iter(units))
+        scale = _quantity("1", unit)
+        same = sq(unit) == sq(card_unit[1]) or (
+            scale is not None and scale == _quantity("1", card_unit[1])
+        )
+        res.add(
+            "2.4.3 Единица измерения",
+            OK if same else INSUFFICIENT,
+            f"Договор: {unit}. Карточка: {card_unit[1]}. Для разных единиц нужен акт альтернативных единиц.",
+            _evidence(res, card, card_unit[0]),
+        )
+    else:
+        res.add(
+            "2.4.3 Единица измерения",
+            INSUFFICIENT,
+            "Нет однозначной базовой единицы в карточке или в строке договора.",
+        )
+    for number, classifier in (("2.4.4", "ОКПД"), ("2.4.5", "ОКВЭД")):
+        pattern = rf"\b{classifier}\s*2?\s*[:№]?\s*(\d{{2}}(?:\.\d{{2,3}})+)(?![.\d])"
+        card_codes = set(re.findall(pattern, card.text, re.I))
+        actual = set()
+        scanned_values = False
+        for file in ctx.role("competition"):
+            for table in file.tables:
+                for candidate in table:
+                    if ens_code in candidate:
+                        codes = re.findall(pattern, " ".join(candidate), re.I)
+                        if codes:
+                            actual.update(codes)
+                            scanned_values |= file.scanned
+                            _row_evidence(res, file, candidate)
+        actual.update(re.findall(pattern, " ".join(row), re.I))
+        if len(card_codes) != 1 or len(actual) != 1:
+            res.add(
+                f"{number} {classifier}2",
+                INSUFFICIENT,
+                "Не извлечён однозначный код в карточке или в строке закупки с этим кодом ЕНС.",
+            )
+            continue
+        expected, observed = next(iter(card_codes)), next(iter(actual))
+        status = (
+            OK
+            if observed == expected
+            else INSUFFICIENT
+            if card.scanned or contract.scanned or scanned_values
+            else FAIL
+        )
+        res.add(
+            f"{number} {classifier}2",
+            status,
+            f"Карточка: {expected}. Закупочная позиция: {observed}.",
+            _evidence(res, card, expected),
         )
 
 
@@ -620,11 +835,73 @@ def _compare_ledger(ctx: Ctx, res: Res, competition: FileData) -> None:
             ),
             ledger_ref,
         )
+        dedicated = [
+            offer
+            for offer in offers
+            if _named_quotes(offer, name)
+            and _match(
+                r"^\s*(?:коммерческое предложение|сч[её]т на оплату)(?:\s*№|\s*$)", offer.text[:240]
+            )
+            and len({m[1] for m in INN_RE.finditer(offer.text)}) == 1
+        ]
+        if len(dedicated) == 1:
+            _ledger_prices(res, competition, name, dedicated[0])
+    if not any(i["label"] == "Цена поставщика за единицу" for i in res.items):
+        res.add(
+            "Позиции, объёмы и цены",
+            INSUFFICIENT,
+            "Для сверки цены нужны отдельное предложение поставщика и однозначная связь его строк с колонкой поставщика в листе.",
+        )
     res.add(
-        "Позиции, объёмы и цены",
+        "Полнота сопоставления КП и листа",
         INSUFFICIENT,
-        "Для сверки каждой цены нужны отдельные предложения и связь их строк с колонками и позициями листа.",
+        "Для полной сверки нужно подтвердить состав всех КП, характеристики, объёмы и состав цены по каждой позиции.",
     )
+
+
+def _ledger_prices(res: Res, competition: FileData, supplier: str, offer: FileData) -> None:
+    items = _item_index(offer)
+    columns = (
+        r"^наименованиекаждойединицы|^наименование(?:товара|продукции)?$",
+        r"^ед\.?изм",
+        r"кол-?во|количеств",
+        re.escape(sq(supplier)),
+    )
+    candidates = list(_column_rows(competition, columns))
+    seen = set()
+    for row, (name, unit, qty, price) in candidates:
+        key = sq(name).casefold()
+        if key in seen or len(items.get(key, [])) != 1:
+            continue
+        if sum(sq(values[0]).casefold() == key for _, values in candidates) != 1:
+            continue
+        seen.add(key)
+        offer_row, offer_unit, offer_qty, offer_price = items[key][0]
+        scale = _quantity("1", unit)
+        recorded, original = parse_ru_number(price), parse_ru_number(offer_price)
+        if (
+            scale is None
+            or scale != _quantity("1", offer_unit)
+            or recorded is None
+            or original is None
+        ):
+            continue
+        _row_evidence(res, offer, offer_row)
+        proof = _row_evidence(res, competition, row)
+        res.add(
+            "Цена поставщика за единицу",
+            OK if recorded == original else INSUFFICIENT,
+            f"«{supplier}», {name}: КП {original}, конкурентный лист {recorded}, за {unit}. При расхождении требуется подтвердить одинаковый состав цены.",
+            proof,
+        )
+        left, right = _quantity(offer_qty, offer_unit), _quantity(qty, unit)
+        if left and right:
+            res.add(
+                "Объём позиции КП и листа",
+                OK if left == right else INSUFFICIENT,
+                f"КП: {offer_qty} {offer_unit}. Лист: {qty} {unit}. При расхождении проверьте учёт объёмов в сравнении цен.",
+                proof,
+            )
 
 
 def _price_from_total(text: str) -> tuple[Decimal, str] | None:
@@ -634,6 +911,58 @@ def _price_from_total(text: str) -> tuple[Decimal, str] | None:
     )
     value = parse_ru_number(match.group(1)) if match else None
     return (value, match.group(0)) if value is not None and match else None
+
+
+def _item_index(file: FileData) -> dict[str, list[tuple[list[str], str, str, str]]]:
+    result: dict[str, list[tuple[list[str], str, str, str]]] = {}
+    columns = (
+        r"^(?:наименование(?:продукции|товара|работ|каждойединицы)?$|товары|номенклатура)",
+        r"^ед\.?изм",
+        r"кол-?во|количеств",
+        r"^ценазаед|^ценаед",
+    )
+    for row, (name, unit, quantity, price) in _column_rows(file, columns, allow_partial=True):
+        if name and parse_ru_number(quantity) is not None:
+            result.setdefault(sq(name).casefold(), []).append((row, unit, quantity, price))
+    return result
+
+
+def _winner_positions(res: Res, offer: FileData, text: str, contract: FileData) -> None:
+    offered = _item_index(replace(offer, tables=md_tables(text)))
+    ordered = _item_index(contract)
+    checked = 0
+    for name in sorted(offered.keys() & ordered.keys()):
+        if len(offered[name]) != 1 or len(ordered[name]) != 1:
+            continue
+        first, unit, qty, price = offered[name][0]
+        second, contract_unit, contract_qty, contract_price = ordered[name][0]
+        a, b = _quantity(qty, unit), _quantity(contract_qty, contract_unit)
+        if not a or not b or a[1] != b[1]:
+            continue
+        checked += 1
+        _row_evidence(res, offer, first)
+        proof = _row_evidence(res, contract, second)
+        res.add(
+            "Количество связанной позиции",
+            OK if a == b else INSUFFICIENT,
+            f"КП: {qty} {unit}. Договор: {contract_qty} {contract_unit}. Для отличающихся объёмов нужно проверить согласованное изменение.",
+            proof,
+        )
+        if _quantity("1", unit) == _quantity("1", contract_unit):
+            p1, p2 = parse_ru_number(price), parse_ru_number(contract_price)
+            if p1 is not None and p2 is not None:
+                res.add(
+                    "Цена за единицу связанной позиции",
+                    OK if p1 == p2 else INSUFFICIENT,
+                    f"КП: {p1}. Договор: {p2}. При расхождении требуется подтвердить одинаковые налоговые и транспортные условия и согласованную цену.",
+                    proof,
+                )
+    if not checked:
+        res.add(
+            "Связанные позиции",
+            INSUFFICIENT,
+            "Не извлечены однозначно связанные строки КП и спецификации в сопоставимых единицах.",
+        )
 
 
 def _winner_comparison(
@@ -646,10 +975,7 @@ def _winner_comparison(
             "Нужны договор и записка с идентификацией выбранного поставщика.",
         )
         return
-    supplier = _match(
-        r'(?:заключени[яеи] договора[^\n]+?\s+с|поставщика[^\n]*?:)\s*(?:ООО|АО|ПАО|ИП)\s*(?:[А-Яа-я]{1,12}\s+){0,3}["«“]([^"»”]+)["»”][^\n]{0,100}?ИНН\s*(\d{10,12})',
-        note.text,
-    )
+    supplier = SUPPLIER.search(norm_ws(note.text))
     if not supplier or not _named_quotes(contract, supplier.group(1)):
         res.add(
             "КП победителя",
@@ -672,20 +998,22 @@ def _winner_comparison(
         ] or [offer.text]
         for text in snippets:
             if (
-                _named_quotes(offer, company)
+                _named_quotes(replace(offer, text=text), company)
                 and inn in {m.group(1) for m in INN_RE.finditer(text)}
-                and _match(r"сч[её]т на оплату|коммерческое предложение", text)
-                and _price_from_total(text)
+                and _match(
+                    r"(?m)^\s*(?:сч[её]т на оплату|коммерческое предложение)(?:\s*№|\s*$)", text
+                )
             ):
                 matches.append((offer, text))
     if len(matches) != 1:
         res.add(
             "КП победителя",
             INSUFFICIENT,
-            "Не выделено единственное КП победителя с надёжным ИНН и итоговой суммой.",
+            "Не выделено единственное КП победителя по названию и ИНН.",
         )
         return
     offer, text = matches[0]
+    _winner_positions(res, offer, text, contract)
     res.add(
         "Поставщик", OK, f"Выбранный поставщик «{company}», ИНН {inn}.", _evidence(res, offer, inn)
     )
@@ -769,7 +1097,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
             "Нужно однозначно сопоставить каждую позицию с карточкой справочника ОКПД2.",
         )
     elif code in {"2.2", "2.3", "2.4"}:
-        _ens(res, code, note, conditions, contract)
+        _ens(ctx, res, code, note, conditions, contract)
     elif code.startswith("3."):
         label = f"9.3.4({code[-1]})"
         res.epoz = await ctx.cite([("main", label)])
