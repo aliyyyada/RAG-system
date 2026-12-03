@@ -40,7 +40,8 @@ echo "==> Версия пакета: $VERSION, платформа образов
 rm -rf "$OUT"; mkdir -p "$OUT"
 
 echo "==> Сборка образов app/worker/proxy"
-docker compose build --pull
+docker compose build --pull app
+docker compose build --pull proxy
 
 echo "==> Загрузка сторонних образов"
 docker compose pull postgres ollama
@@ -63,6 +64,8 @@ if docker save --help 2>/dev/null | grep -q -- '--platform'; then SAVE_ARGS=(--p
 docker save "${SAVE_ARGS[@]+"${SAVE_ARGS[@]}"}" -o "$OUT/images.tar" $IMAGES
 echo "$IMAGES" > "$OUT/images.txt"
 
+ARCHIVES=(images.tar)
+if [[ "${SKIP_MODELS:-0}" != "1" ]]; then
 echo "==> Скачивание моделей Ollama"
 MODELS_VOL="rag_bundle_models_$$"
 docker volume create "$MODELS_VOL" >/dev/null
@@ -80,6 +83,10 @@ echo "==> Реранкер bge-reranker-v2-m3 (ONNX, int8) — работает 
 RERANKER_PLATFORM="$HOST_PLATFORM" ./scripts/offline/export-reranker.sh "$OUT/reranker"
 tar -C "$OUT/reranker" -cf "$OUT/reranker-model.tar" .
 rm -rf "$OUT/reranker"
+ARCHIVES+=(ollama-models.tar reranker-model.tar)
+else
+  echo "==> Пакет обновления: модели не включены"
+fi
 
 echo "==> Копирование файлов установки"
 cp docker-compose.yml docker-compose.cpu.yml .env.example "$OUT/"
@@ -87,7 +94,7 @@ cp -r scripts docs "$OUT/"
 mkdir -p "$OUT/certs" && cp certs/README.md "$OUT/certs/"
 cp README.md "$OUT/"
 echo "$VERSION" > "$OUT/VERSION"
-(cd "$OUT" && "${SHA256[@]}" images.tar ollama-models.tar reranker-model.tar > SHA256SUMS)
+(cd "$OUT" && "${SHA256[@]}" "${ARCHIVES[@]}" > SHA256SUMS)
 
 echo "==> Готово: $OUT ($(du -sh "$OUT" | cut -f1))"
 echo "    Перенесите папку на сервер завода и запустите scripts\\offline\\install.ps1"
