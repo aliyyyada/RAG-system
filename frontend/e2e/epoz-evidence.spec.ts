@@ -1,0 +1,51 @@
+import { expect, test } from '@playwright/test'
+import { loginAs } from './helpers'
+
+test('ЕПоЗ показывает два документа с выделенными фрагментами и выгружает Excel', async ({ page }) => {
+  await page.route('**/api/auth/me', async route => {
+    const response = await route.fetch()
+    const user = await response.json()
+    await route.fulfill({ response, json: { ...user, permissions: [...(user.permissions ?? []), 'skill.epoz_check.use'] } })
+  })
+  const names = ['Договор.docx', 'Коммерческое предложение.pdf']
+  const files = names.map((name, i) => ({
+    id: i + 1, name, role_label: i ? 'КП' : 'Договор', parse_status: 'done',
+    pages: 1, ocr_pages: 0, data: {},
+  }))
+  const quotes = names.map((file, i) => ({ file, file_id: i + 1, page: 1, text: `Количество: ${i + 1} шт.` }))
+  await page.route('**/api/checks/config', route => route.fulfill({
+    json: { ready: true, roles: [], criteria: [], customer_group: 'I', limits: { max_files: 10, max_file_mb: 20 } },
+  }))
+  await page.route('**/api/checks/current', route => route.fulfill({
+    json: { run: {
+      id: 21, status: 'done', created_at: '2026-11-23T12:00:00Z', params: { customer_group: 'I' },
+      progress: {}, epoz: { edition_id: 1 }, files,
+      counts: { ok: 0, fail: 1, warn: 0, manual: 0 },
+      results: [{ code: '7.4', block: 7, block_title: 'Сверка', title: 'Количество', status: 'fail',
+        summary: 'Разные количества', description: 'Количество должно совпадать',
+        items: [], quotes, epoz: [], values: {},
+      }],
+    } },
+  }))
+  for (const [i, quote] of quotes.entries()) {
+    await page.route(`**/api/checks/21/files/${i + 1}/text`, route => route.fulfill({
+      json: { text: `--- стр. 1 ---\nНачало документа\n${quote.text.replace(' ', '\n')}\nКонец документа` },
+    }))
+  }
+  await page.route('**/api/checks/21/report.xlsx', route => route.fulfill({
+    contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: 'mock',
+  }))
+  await loginAs(page, 'T-0004')
+  await page.goto('/epoz-check')
+  await page.getByTestId('check-open').click()
+  await page.getByTestId('crit-7.4').getByRole('button', { name: /7\.4/ }).click()
+  const evidence = page.getByRole('complementary', { name: 'Документы по пункту отчёта' })
+  for (const quote of quotes) {
+    const panel = evidence.getByRole('article').filter({ hasText: quote.file })
+    await expect(panel.locator('pre mark')).toHaveText(quote.text)
+    await expect(panel.locator('pre')).toContainText('Начало документа')
+  }
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Скачать Excel' }).click()
+  expect((await downloadPromise).suggestedFilename()).toBe('epoz-21.xlsx')
+})

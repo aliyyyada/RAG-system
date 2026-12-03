@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,10 +27,11 @@ from app.auth.deps import SessionDep, SettingsDep, client_ip, require_permission
 from app.auth.rbac import Principal
 from app.auth.service import write_audit
 from app.ingest.files import EXTENSIONS, detect_type
-from app.models import Document
+from app.models import Document, DocumentFile
 from epoz import loader
 from epoz.checks import runner, service
 from epoz.checks.customer_data import PROFILE, criterion_number
+from epoz.checks.export import build_report
 from epoz.checks.roles import ROLES, guess_role
 from epoz.models import CheckFile, CheckRun, EpozPart
 
@@ -242,6 +243,43 @@ async def get_run(run_id: int, principal: CheckUser, session: SessionDep) -> dic
     data = await service.serialize_run(session, run)
     await session.commit()
     return data
+
+
+@router.get("/{run_id}/report.xlsx")
+async def download_report(run_id: int, principal: CheckUser, session: SessionDep) -> Response:
+    run = await _own_run(session, principal, run_id)
+    if run.session_id != principal.session_id:
+        raise _err(404, "not_found", "Отчёт не найден")
+    data = await service.serialize_run(session, run)
+    await service.touch(session, run.id)
+    await session.commit()
+    return Response(
+        await asyncio.to_thread(build_report, data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="epoz-{run_id}.xlsx"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get("/{run_id}/files/{file_id}/text")
+async def preview_file(
+    run_id: int, file_id: int, principal: CheckUser, session: SessionDep, response: Response
+) -> dict[str, str]:
+    run = await _own_run(session, principal, run_id)
+    file = await session.get(CheckFile, file_id)
+    if file is None or file.run_id != run.id or run.session_id != principal.session_id:
+        raise _err(404, "not_found", "Файл проверки не найден")
+    text = await session.scalar(
+        select(DocumentFile.text)
+        .join(Document, DocumentFile.document_id == Document.id)
+        .where(Document.id == file.document_id, Document.check_run_id == run.id)
+    )
+    await service.touch(session, run.id)
+    await session.commit()
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"text": text or ""}
 
 
 @router.get("/{run_id}/files/{file_id}")

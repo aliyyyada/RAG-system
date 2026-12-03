@@ -12,14 +12,14 @@ import AppIcon from '@/components/AppIcon.vue'
 
 // Модальное окно на Reka UI (фокус внутри окна, Esc, aria) в стиле дизайн-системы.
 const open = defineModel<boolean>('open', { required: true })
-defineProps<{ title: string; description?: string; wide?: boolean }>()
+defineProps<{ title: string; description?: string; wide?: boolean; width?: string }>()
 </script>
 
 <template>
   <DialogRoot v-model:open="open">
     <DialogPortal>
       <DialogOverlay class="dlg-overlay" />
-      <DialogContent class="dlg" :style="wide ? { width: '720px' } : undefined">
+      <DialogContent class="dlg" :style="width || wide ? { width: width ?? '720px' } : undefined">
         <div class="dlg-h">
           <DialogTitle as="h3">{{ title }}</DialogTitle>
           <DialogClose class="icon-btn" aria-label="Закрыть"><AppIcon name="x" /></DialogClose>

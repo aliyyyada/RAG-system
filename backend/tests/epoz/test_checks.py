@@ -348,6 +348,22 @@ async def test_only_author_sees_check_and_package_is_hidden(
     assert source.content.startswith(b"PK")
     assert source.headers["cache-control"] == "private, no-store"
     assert (await client.get(source_url, headers=check_env["admin"])).status_code == 404
+    preview = await client.get(f"{source_url}/text", headers=check_env["member"])
+    assert preview.status_code == 200 and quote["text"] in " ".join(preview.json()["text"].split())
+    assert preview.headers["cache-control"] == "private, no-store"
+    export_url = f"/api/checks/{rid}/report.xlsx"
+    export = await client.get(export_url, headers=check_env["member"])
+    assert export.status_code == 200 and export.headers["cache-control"] == "private, no-store"
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    book = load_workbook(BytesIO(export.content))
+    assert book.sheetnames == ["Проверка", "Доказательства"]
+    assert book["Проверка"].auto_filter.ref.startswith("A1:G")
+    assert any(row[1] == quote["file"] for row in book["Доказательства"].values)
+    for url in (f"{source_url}/text", export_url):
+        assert (await client.get(url, headers=check_env["admin"])).status_code == 404
     # Чужую проверку не открыть: ни обычному пользователю, ни администратору, ни гостю.
     for headers in (check_env["admin"], check_env["outsider"], None):
         assert (await client.get(f"/api/checks/{rid}", headers=headers)).status_code in (

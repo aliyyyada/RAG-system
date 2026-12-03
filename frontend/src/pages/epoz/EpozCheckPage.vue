@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import StateBlock from '@/components/StateBlock.vue'
+import CheckEvidence from './CheckEvidence.vue'
 import AppDialog from '@/components/ui/AppDialog.vue'
 import FormError from '@/components/ui/FormError.vue'
 import { ApiError } from '@/api/client'
@@ -28,6 +29,7 @@ const dragging = ref(false)
 const showResults = ref(false)
 const onlyIssues = ref(false)
 const openCode = ref<string | null>(null)
+const focusedQuote = ref<CheckQuote | null>(null)
 let timer: number | undefined
 
 const STATUS = {
@@ -173,6 +175,7 @@ const blocks = computed(() => {
 })
 const toggle = (code: string) => {
   downloadError.value = null
+  focusedQuote.value = null
   openCode.value = openCode.value === code ? null : code
 }
 async function downloadQuote(r: CheckRun, q: CheckQuote) {
@@ -181,6 +184,36 @@ async function downloadQuote(r: CheckRun, q: CheckQuote) {
     await checkApi.download(r.id, q.file_id, q.file)
   } catch (e) {
     downloadError.value = e instanceof Error ? e.message : 'Не удалось скачать файл'
+  }
+}
+const evidence = computed(() => {
+  const current = run.value
+  const result = current?.results.find(r => r.code === openCode.value)
+  if (!current || !result) return []
+  const findings = result.items.filter(item => item.status === 'fail').flatMap(item => item.quote ? [item.quote] : [])
+  const quotes = [
+    ...(focusedQuote.value ? [focusedQuote.value] : []),
+    ...findings, ...result.quotes, ...result.items.flatMap(item => item.quote ? [item.quote] : []),
+  ]
+  return current.files.flatMap(file => {
+    const matches = quotes.filter(q => q.file_id === file.id || (
+      q.file_id === undefined && q.file === file.name && current.files.filter(f => f.name === q.file).length === 1
+    ))
+    const unique = [...new Map(matches.map(q => [JSON.stringify([q.page, q.text]), q])).values()]
+    return unique.length ? [{ file, quotes: unique }] : []
+  })
+})
+const exportBusy = ref(false)
+const exportError = ref('')
+async function exportReport(id: number) {
+  exportError.value = ''
+  exportBusy.value = true
+  try {
+    await checkApi.exportReport(id)
+  } catch {
+    exportError.value = 'Не удалось выгрузить отчёт.'
+  } finally {
+    exportBusy.value = false
   }
 }
 const downloadError = ref<string | null>(null)
@@ -300,8 +333,9 @@ const locationText = (q: CheckQuote) =>
       </div>
     </template>
 
-    <AppDialog v-if="run" v-model:open="showResults" title="Результат проверки" :description="`Пунктов проверки: ${run.results.length}`" wide>
-      <div data-testid="check-result">
+    <AppDialog v-if="run" v-model:open="showResults" title="Результат проверки" :description="`Пунктов проверки: ${run.results.length}`" :width="openCode ? 'min(1500px, 96vw)' : '720px'">
+      <div data-testid="check-result" class="report-layout" :class="{ split: openCode }">
+        <div class="report-list">
         <div class="small muted" style="margin-bottom: 8px">
           Проверено для заказчика {{ run.params.customer_group ? run.params.customer_group + ' группы' : '(группа не задана)' }}
           · редакция ЕПоЗ №{{ run.epoz.edition_id }}. Результат рекомендательный: решение принимает специалист.
@@ -336,9 +370,9 @@ const locationText = (q: CheckQuote) =>
               <div v-for="(i, n) in r.items" :key="n" class="small" style="margin-bottom: 6px">
                 <span class="badge" :class="st(i.status).cls">{{ st(i.status).icon }} {{ st(i.status).text }}</span>
                 <b> {{ i.label }}</b><span v-if="i.note">: {{ i.note }}</span>
-                <div v-if="i.quote" class="muted" style="margin-left: 26px"><template v-if="i.quote.text">«{{ i.quote.text }}» — </template> <button v-if="i.quote.file_id !== undefined" type="button" class="btn btn-secondary" @click="downloadQuote(run, i.quote)">{{ i.quote.file }}</button><template v-else>{{ i.quote.file }}</template><span v-if="locationText(i.quote)">, {{ locationText(i.quote) }}</span></div>
+                <div v-if="i.quote" class="muted" style="margin-left: 26px"><template v-if="i.quote.text">«{{ i.quote.text }}» — </template> <button v-if="i.quote.file_id !== undefined" type="button" class="btn btn-secondary" @click="focusedQuote = i.quote">{{ i.quote.file }}</button><template v-else>{{ i.quote.file }}</template><span v-if="locationText(i.quote)">, {{ locationText(i.quote) }}</span></div>
               </div>
-              <div v-for="(q, n) in r.quotes" :key="n" class="small muted"><template v-if="q.text">«{{ q.text }}» — </template> <button v-if="q.file_id !== undefined" type="button" class="btn btn-secondary" @click="downloadQuote(run, q)">{{ q.file }}</button><template v-else>{{ q.file }}</template><span v-if="locationText(q)">, {{ locationText(q) }}</span></div>
+              <div v-for="(q, n) in r.quotes" :key="n" class="small muted"><template v-if="q.text">«{{ q.text }}» — </template> <button v-if="q.file_id !== undefined" type="button" class="btn btn-secondary" @click="focusedQuote = q">{{ q.file }}</button><template v-else>{{ q.file }}</template><span v-if="locationText(q)">, {{ locationText(q) }}</span></div>
               <div v-if="r.epoz.length" class="epoz-box">
                 <div class="small"><b>Что говорит ЕПоЗ</b></div>
                 <div v-for="e in r.epoz" :key="e.part + e.label" class="small muted">
@@ -349,8 +383,18 @@ const locationText = (q: CheckQuote) =>
           </div>
         </section>
         <p v-if="!blocks.length" class="small muted">Замечаний нет.</p>
+        </div>
+        <aside v-if="openCode" class="report-evidence" aria-label="Документы по пункту отчёта">
+          <h4>Документы по пункту {{ openCode }}</h4>
+          <div v-if="evidence.length" class="evidence-grid" :class="{ multiple: evidence.length > 1 }">
+            <CheckEvidence v-for="entry in evidence" :key="`${run.id}-${openCode}-${entry.file.id}`" :run-id="run.id" :file="entry.file" :quotes="entry.quotes" />
+          </div>
+          <p v-else class="small muted">У пункта нет привязанных фрагментов документов.</p>
+        </aside>
       </div>
       <template #footer>
+        <span v-if="exportError" class="small" role="alert">{{ exportError }}</span>
+        <button class="btn btn-secondary" type="button" :disabled="exportBusy || !run.results.some(r => r.status)" @click="exportReport(run.id)">Скачать Excel</button>
         <button class="btn btn-secondary" type="button" @click="showResults = false">Закрыть</button>
         <button class="btn btn-secondary" type="button" @click="clear">Очистить данные</button>
       </template>
@@ -359,6 +403,16 @@ const locationText = (q: CheckQuote) =>
 </template>
 
 <style scoped>
+.report-layout.split { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr); gap: 16px; }
+.report-layout.split > * { min-width: 0; max-height: 65vh; overflow: auto; }
+.report-evidence h4 { margin: 0 0 8px; }
+.evidence-grid { display: grid; gap: 10px; }
+.evidence-grid.multiple { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 800px) {
+  .report-layout.split, .evidence-grid.multiple { grid-template-columns: minmax(0, 1fr); }
+  .report-layout.split > * { max-height: none; }
+}
+
 .dropzone { display: flex; gap: 14px; align-items: center; padding: 18px 20px; border: 2px dashed var(--line-strong); border-radius: var(--radius); cursor: pointer; background: var(--surface-2); }
 .dropzone.on, .dropzone:hover { border-color: var(--accent); background: #fff; }
 .crit { border: 1px solid var(--line); margin-bottom: 6px; }

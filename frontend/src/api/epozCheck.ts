@@ -83,6 +83,8 @@ export const checkApi = {
   },
   start: (form: FormData) => api<CheckRun>('/checks', { form }),
   current: () => api<{ run: CheckRun | null }>('/checks/current'),
+  preview: (runId: number, fileId: number) => api<{ text: string }>(`/checks/${runId}/files/${fileId}/text`),
+  exportReport: (runId: number) => downloadFile(`/checks/${runId}/report.xlsx`, `epoz-${runId}.xlsx`),
   download: (runId: number, fileId: number, filename: string) =>
     downloadFile(`/checks/${runId}/files/${fileId}`, filename),
   clear: (id: number) => api<void>(`/checks/${id}`, { method: 'DELETE' }),
