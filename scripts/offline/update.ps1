@@ -22,7 +22,7 @@ foreach ($pair in @(@("postgres","/var/lib/postgresql/data","rag_pgdata"),@("oll
 }
 $models = D compose exec -T ollama ollama list | Out-String
 foreach ($model in @($old.services.app.environment.LLM_MODEL,$old.services.app.environment.LLM_FALLBACK_MODEL,$old.services.app.environment.EMBEDDING_MODEL)) {
-  if (!$model -or $models -notmatch ("(?m)^"+[regex]::Escape($model)+"\s")) { throw "Missing configured model: $model" }
+  if (!$model -or $models -notmatch ("(?m)^"+[regex]::Escape($model)+"(?::latest)?\s")) { throw "Missing configured model: $model" }
 }
 if ($old.services.app.environment.RERANKER -eq "onnx") {
   D compose exec -T app sh -c 'test -n "$(find /models/reranker -name "*.onnx" -print -quit)"'
@@ -55,14 +55,15 @@ if (!$CpuOnly) {
   & docker run --rm --pull never --gpus all --entrypoint nvidia-smi $old.services.ollama.image
   if ($LASTEXITCODE -ne 0) { $CpuOnly = $true }
 }
-D compose stop app worker proxy fake-service
+D compose stop app worker proxy
+if ($old.services.PSObject.Properties.Name -contains "fake-service") { D compose stop fake-service }
 try {
   $db = $old.services.postgres.environment
   D compose exec -T postgres pg_dump -U $db.POSTGRES_USER -d $db.POSTGRES_DB -Fc -f /tmp/rag-update.dump
   D compose exec -T postgres pg_restore -l /tmp/rag-update.dump | Out-Null
   D compose cp postgres:/tmp/rag-update.dump (Join-Path $backup database.dump)
   D compose exec -T postgres rm /tmp/rag-update.dump
-  D compose run --rm --no-deps --no-build --pull never -v "${backup}:/backup" --entrypoint tar app -C /data/documents -cf /backup/documents.tar .
+  D compose run --rm --no-deps --no-build --pull never --user 0 -v "${backup}:/backup" --entrypoint tar app -C /data/documents -cf /backup/documents.tar .
   Copy-Item (Join-Path $stage docker-compose.yml),(Join-Path $stage docker-compose.cpu.yml),(Join-Path $stage .env) $Root -Force
   $compose = @("compose","-f","docker-compose.yml")
   if ($CpuOnly) { $compose += @("-f","docker-compose.cpu.yml") }
