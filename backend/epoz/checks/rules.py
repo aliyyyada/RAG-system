@@ -161,13 +161,12 @@ class Ctx:
 
     async def app14_limit(self, code: str) -> dict[str, Any] | None:
         """Предельный срок оплаты по коду ОКПД2 из Приложения 14 (по началу кода)."""
-        active = await loader.get_active(self.session)
-        if active is None:
-            return None
         from epoz.models import EpozPart
 
         part = await self.session.scalar(
-            select(EpozPart).where(EpozPart.edition_id == active.id, EpozPart.part_key == "app14")
+            select(EpozPart).where(
+                EpozPart.edition_id == self.run.epoz_edition_id, EpozPart.part_key == "app14"
+            )
         )
         if part is None:
             return None

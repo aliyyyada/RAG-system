@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 from epoz.checks.customer_llm import compare_delivery
-from epoz.checks.extract import payment_days
+from epoz.checks.extract import DAYS_RE, payment_clauses, payment_days
 from epoz.checks.pkg import FileData
 from epoz.checks.rules import CLARIFY, FAIL, INSUFFICIENT, NOT_REQUIRED, OK, Ctx, Res
 from epoz.checks.textutil import INN_RE, KPP_RE, md_tables, norm_ws, parse_ru_number, sq
@@ -101,7 +101,7 @@ SUPPLIER = re.compile(
     r"[^;]{0,70}?ИНН\s*[:№]?\s*(\d{10}|\d{12})\b",
     re.I,
 )
-REGISTRY = r"^.*(?:выписка из (?:егрюл|единого государственного реестра юридических лиц)|(?:выгрузка|выписка|карточка контрагента).*АС ФЗД).*$"
+REGISTRY = r"выписка\s+из\s+(?:егрюл|единого\s+государственного\s+реестра\s+юридических\s+лиц)|выгрузка[^\n]*АС\s+ФЗД"
 ORG_FIELDS = {
     "ИНН": INN_RE,
     "КПП": KPP_RE,
@@ -112,7 +112,16 @@ ORG_FIELDS = {
 
 def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
     sources = [f for f in ctx.files if f.ok and f.id != note.id and _match(REGISTRY, f.text[:4000])]
+    unresolved = [file for file in ctx.files if file.role == "registry" and file not in sources]
+    for file in unresolved:
+        res.add(
+            "Выписка ЕГРЮЛ",
+            INSUFFICIENT,
+            f"«{file.name}»: не удалось прочитать выписку или подтвердить её вид по заголовку.",
+        )
     if not sources:
+        if unresolved:
+            return
         status = INSUFFICIENT if any(not f.ok for f in ctx.files) else NOT_REQUIRED
         res.add(
             "Реквизиты поставщика",
@@ -137,10 +146,17 @@ def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
         flags=re.I,
     )[0]
     for source in sources:
-        inns = {m.group(1) for m in INN_RE.finditer(source.text)}
+        registry_text = re.split(
+            r"сведения (?:о лице,? имеющем право|об учредителях|об участниках|о держателе реестра)",
+            source.text,
+            maxsplit=1,
+            flags=re.I,
+        )[0]
+        registry_text = re.sub(r"[ 	]*\|[ 	]*", " ", registry_text)
+        inns = {m.group(1) for m in INN_RE.finditer(registry_text)}
         name_matches = bool(_named_quotes(source, company))
         ogrn = ORG_FIELDS["ОГРН"].search(note_block)
-        source_ogrns = {m.group(1) for m in ORG_FIELDS["ОГРН"].finditer(source.text)}
+        source_ogrns = {m.group(1) for m in ORG_FIELDS["ОГРН"].finditer(registry_text)}
         if len(inns) != 1 or not (
             inn in inns or (name_matches and ogrn and source_ogrns == {ogrn[1]})
         ):
@@ -152,7 +168,16 @@ def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
             continue
         for label, pattern in ORG_FIELDS.items():
             a = {norm_ws(m[1]) for m in pattern.finditer(note_block)}
-            b = {norm_ws(m[1]) for m in pattern.finditer(source.text)}
+            b = {norm_ws(m[1]) for m in pattern.finditer(registry_text)}
+            if label == "Адрес" and not b:
+                b = {
+                    norm_ws(m[1])
+                    for m in re.finditer(
+                        r"адрес юридического лица(?:[ \t]*:[ \t]*|[ \t\r\n]+)([^\n]+)",
+                        registry_text,
+                        re.I,
+                    )
+                }
             if len(a) != 1 or len(b) != 1:
                 res.add(
                     label,
@@ -401,6 +426,59 @@ def _compare_conditions(
             )
 
 
+async def _check_payment_appendix(
+    ctx: Ctx,
+    res: Res,
+    conditions: FileData | None,
+    contract: FileData | None,
+) -> None:
+    field = _field(conditions, CONDITION_FIELDS["ОКПД2"])
+    if not field or not contract or not conditions:
+        return
+    codes = set(re.findall(r"(?<![.\d])\d{2}(?:\.\d{2,3})*(?![.\d])", field[1]))
+    payments = [
+        (clause, match)
+        for clause in payment_clauses(contract.text)
+        if _match(r"(?: с| со| от) (?:даты|дня|момента) .{0,80}(?:при[её]мк|при[её]моч)", clause)
+        for match in DAYS_RE.finditer(clause)
+    ]
+    for code in sorted(codes):
+        limit = await ctx.app14_limit(code)
+        if limit is None:
+            continue
+        _reference(
+            res,
+            "Приложение №14 ЕПоЗ",
+            limit["code"],
+            f"{limit['name']}. {limit['term']}",
+        )
+        _evidence(res, conditions, field[0])
+        if len(payments) != 1 or not (payments[0][1][2] or "").lower().startswith("календарн"):
+            res.add(
+                "Срок оплаты по Приложению №14",
+                INSUFFICIENT,
+                "Для автоматического сопоставления нужен однозначный срок в календарных днях с даты приёмки.",
+            )
+            continue
+        clause, match = payments[0]
+        days = int(match[1])
+        if _match(r"конкретный срок|решением", limit["term"]):
+            res.add(
+                "Срок оплаты по Приложению №14",
+                INSUFFICIENT,
+                "Конкретный срок нужно подтвердить решением уполномоченного органа.",
+                _evidence(res, contract, clause),
+            )
+            continue
+        status = OK if days <= limit["days"] else INSUFFICIENT if contract.scanned else FAIL
+        res.add(
+            "Срок оплаты по Приложению №14",
+            status,
+            f"Договор: {days} календарных дней с приёмки. Предел по коду {limit['code']}: {limit['days']} дней.",
+            _evidence(res, contract, clause),
+        )
+
+
 def _goz(res: Res, note: FileData | None) -> str | None:
     m = note and _match(r"^3\.\s*закупка осуществляется в целях\s*:\s*([^\n]+)", note.text)
     if m and note:
@@ -437,6 +515,109 @@ def _contract_kind(contract: FileData | None) -> tuple[str, str] | None:
         )
     letter = _match(r"настоящее письмо считать договорным", contract.text)
     return ("Договорное письмо", letter.group(0)) if letter else None
+
+
+def _check_contract_form(
+    res: Res,
+    code: str,
+    note: FileData | None,
+    contract: FileData | None,
+) -> None:
+    classification = Res()
+    category = _goz(classification, note)
+    kind = _contract_kind(contract)
+    res.quotes.extend(classification.quotes)
+    if kind and contract:
+        _evidence(res, contract, kind[1])
+    if code == "4.2" and (category == "неГОЗ" or (kind and kind[0] == "Проект договора")):
+        res.add(
+            "Применимость приказа №155к",
+            NOT_REQUIRED,
+            "Приказ относится к договорному письму по ГОЗ.",
+        )
+        return
+    if not contract or not kind:
+        res.add("Выбор формы", CLARIFY, "Нужно установить вид договорного документа.")
+        return
+    if kind[0] == "Проект договора":
+        _reference(
+            res,
+            "Приказ №705к от 19.07.2024",
+            "1",
+            "Формы договора по ГОЗ и для коммерческой закупки введены на срок до 31.12.2024.",
+        )
+        res.add(
+            "Форма договора",
+            INSUFFICIENT,
+            "Для сверки проекта договора нужна редакция формы, действующая на дату закупки, либо подтверждение применимости формы поставщика.",
+        )
+        return
+    if not category:
+        res.add("Выбор формы", CLARIFY, "Нужна документально подтверждённая категория ГОЗ/неГОЗ.")
+        return
+    goz = category == "ГОЗ"
+    source = "Приказ №155к от 18.02.2025" if goz else "Приказ №582к от 18.06.2024"
+    appendix = "Приложение" if goz else "Приложение №1"
+    _reference(
+        res,
+        source,
+        appendix,
+        "Для договорного письма по ГОЗ применяется новая редакция по №155к; для коммерческой закупки сохраняется приложение №1 к №582к.",
+    )
+    text = norm_ws(contract.text)
+    markers = [
+        (
+            "Оферта заказчика",
+            r"настоящее письмо считать договорным.{0,100}оферт[ыа].{0,70}чтз[-–— ]уралтра[kк]",
+        ),
+        ("Акцепт отгрузкой", r"по отгрузке.{0,100}акцептом оферты"),
+        (
+            "Условия передачи продукции",
+            r"датой исполнения.{0,90}обязательств по поставке продукции",
+        ),
+    ]
+    if goz:
+        markers.extend(
+            [
+                ("Условия расчёта по ГОЗ", r"без открытия отдельного сч[её]та поставщиком"),
+                ("Документ качества ОТК", r"документом качества отк поставщика"),
+                (
+                    "Гарантийный срок для претензий",
+                    r"претензии к качеству продукции.{0,100}гарантийного срока",
+                ),
+            ]
+        )
+    if code == "4.3":
+        offer = _match(markers[0][1], text)
+        if offer:
+            res.add(
+                "Форма заказчика",
+                OK,
+                f"В документе найдена оферта заказчика. Эталон: {source}, {appendix.lower()}.",
+                _evidence(res, contract, offer[0]),
+            )
+        else:
+            res.add(
+                "Форма заказчика или поставщика",
+                INSUFFICIENT,
+                "В тексте не подтверждён признак оферты заказчика.",
+            )
+        return
+    for label, pattern in markers:
+        match = _match(pattern, text)
+        res.add(
+            label,
+            OK if match else INSUFFICIENT,
+            "Формулировка найдена."
+            if match
+            else "Формулировка не подтверждена. Проверьте раздел документа.",
+            _evidence(res, contract, match[0]) if match else None,
+        )
+    res.add(
+        "Полнота сверки формы",
+        INSUFFICIENT,
+        "Проверены признаки типового письма. Состав обязательных условий и допустимые изменения требуют подтверждения.",
+    )
 
 
 def _arithmetic(res: Res, competition: FileData | None) -> None:
@@ -507,8 +688,6 @@ def _arithmetic(res: Res, competition: FileData | None) -> None:
 
 
 UNAVAILABLE = {
-    "4.3": (INSUFFICIENT, "Нужны утверждённые формы и идентифицируемая редакция формы в пакете."),
-    "4.4": (CLARIFY, "Нужны применимая утверждённая форма и перечень её обязательных пунктов."),
     "4.5": (
         CLARIFY,
         "Нужно правило направления записки на ЮрУ для установленного вида и формы договора.",
@@ -522,7 +701,10 @@ UNAVAILABLE = {
         CLARIFY,
         "Нужно установить порядок закупки и обязательность запроса по применимой методике.",
     ),
-    "6.2": (CLARIFY, "Уточните, приложение №14 какого документа задаёт требования к запросу КП."),
+    "6.2": (
+        CLARIFY,
+        "Предоставленное Приложение №14 ЕПоЗ регулирует сроки оплаты. Нужно уточнить источник требований к содержанию запроса КП.",
+    ),
     "6.3": (
         INSUFFICIENT,
         "Нужна разбивка приложений по запросам, ответам, счетам и поставщикам, включая даты и реквизиты.",
@@ -581,6 +763,28 @@ def _ens(
     )
     if code == "2.2":
         return
+    if code == "2.4":
+        positions = list(_column_rows(contract, (r"^наименование.*енс",))) or list(
+            _column_rows(contract, (r"^наименованиепродукции|^наименованиекаждойединицы|^товар$",))
+        )
+        if not contract or not positions:
+            res.add(
+                "Сопоставление с ЕНС",
+                INSUFFICIENT,
+                "В спецификации не извлечены наименования позиций.",
+            )
+            return
+        names = [sq(name) for _, (name,) in positions]
+        for row, (name,) in positions:
+            if names.count(sq(name)) != 1:
+                res.add(
+                    "Сопоставление с ЕНС",
+                    INSUFFICIENT,
+                    f"Наименование «{name}» встречается в нескольких позициях договора.",
+                )
+                continue
+            _ens_card(ctx, res, contract, row, name)
+        return
     values = list(_column_rows(contract, (r"^коденс", r"наименование.*енс")))
     if not contract or not values:
         res.add(
@@ -605,58 +809,33 @@ def _ens(
             f"Код: {ens_code}, наименование: {name}.",
             _row_evidence(res, contract, row),
         )
-    if code == "2.4":
-        verified = False
-        for row, (ens_code, name) in values:
-            if _match(r"^\d{4,}$", ens_code) and not _match(r"^отсутствует$|^нет$|^[-—]$", name):
-                verified = True
-                _ens_card(ctx, res, contract, row, ens_code, name)
-        if not verified:
-            res.add(
-                "Сопоставление с ЕНС",
-                INSUFFICIENT,
-                "Нет позиций с подтверждённым кодом и наименованием ЕНС.",
-            )
 
 
-def _ens_card(
-    ctx: Ctx, res: Res, contract: FileData, row: list[str], ens_code: str, name: str
-) -> None:
-    cards = [
-        f
-        for f in ctx.files
-        if f.ok
-        and f.id != contract.id
-        and _match(r"^.*(?:карточка.*(?:ЕНС|номенклатуры)|выгрузка.*ЕНС).*$", f.text[:2500])
-        and _match(rf"код\s+ЕНС\s*[:№]?\s*{re.escape(ens_code)}\b", f.text)
-    ]
+def _ens_card(ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str) -> None:
+    cards = []
+    for file in ctx.files:
+        if not file.ok or file.id == contract.id:
+            continue
+        if not _match(r"^.*(?:карточка.*(?:ЕНС|номенклатуры)|выгрузка.*ЕНС).*$", file.text[:2500]):
+            continue
+        card_names = list(
+            re.finditer(r"^наименование(?: номенклатуры)?\s*:\s*([^\n]+)", file.text, re.I | re.M)
+        )
+        if len(card_names) == 1 and sq(card_names[0][1]) == sq(name):
+            cards.append((file, card_names[0][0]))
     if len(cards) != 1:
         res.add(
             "Карточка ЕНС",
             INSUFFICIENT,
-            f"Для позиции с кодом {ens_code} нужна однозначно связанная карточка ЕНС.",
+            f"Для позиции «{name}» нужна однозначно связанная карточка ЕНС с таким наименованием.",
         )
         return
-    card = cards[0]
+    card, name_field = cards[0]
     _row_evidence(res, contract, row)
-    res.add("2.4.1 Код ЕНС", OK, ens_code, _evidence(res, card, ens_code))
-    card_name = _match(r"^наименование(?: номенклатуры)?\s*:\s*([^\n]+)", card.text)
-    if card_name:
-        res.add(
-            "2.4.2 Наименование ЕНС",
-            OK if sq(card_name[1]) == sq(name) else INSUFFICIENT,
-            f"Договор: {name}. Карточка: {card_name[1]}.",
-            _evidence(res, card, card_name[0]),
-        )
-    else:
-        res.add(
-            "2.4.2 Наименование ЕНС",
-            INSUFFICIENT,
-            "В карточке не извлечено явное поле наименования.",
-        )
+    res.add("2.4.2 Наименование ЕНС", OK, name, _evidence(res, card, name_field))
     units = {
         cells[1]
-        for candidate, cells in _column_rows(contract, (r"^коденс", r"^ед\.?изм"))
+        for candidate, cells in _column_rows(contract, (r"^наименование", r"^ед\.?изм"))
         if candidate == row
     }
     card_unit = _match(r"^(?:базовая )?единица измерения\s*:\s*([^\n]+)", card.text)
@@ -683,21 +862,34 @@ def _ens_card(
         card_codes = set(re.findall(pattern, card.text, re.I))
         actual = set()
         scanned_values = False
-        for file in ctx.role("competition"):
-            for table in file.tables:
-                for candidate in table:
-                    if ens_code in candidate:
-                        codes = re.findall(pattern, " ".join(candidate), re.I)
-                        if codes:
-                            actual.update(codes)
-                            scanned_values |= file.scanned
-                            _row_evidence(res, file, candidate)
+        for file in [contract, *ctx.role("competition")]:
+            for candidate, (position_name, value) in _column_rows(
+                file, (r"^наименование|^товар$|^номенклатура$", rf"^{classifier.lower()}2?$")
+            ):
+                if sq(position_name) != sq(name) or (file.id == contract.id and candidate != row):
+                    continue
+                actual.update(re.findall(r"(?<![.\d])\d{2}(?:\.\d{2,3})+(?![.\d])", value))
+                scanned_values |= file.scanned
+                _row_evidence(res, file, candidate)
+            if file.id != contract.id:
+                for table in file.tables:
+                    for candidate in table:
+                        names = [
+                            re.split(r"\b(?:ОКПД|ОКВЭД)\s*2?\b", cell, maxsplit=1, flags=re.I)[0]
+                            for cell in candidate
+                        ]
+                        if sq(name) in map(sq, names):
+                            codes = re.findall(pattern, " ".join(candidate), re.I)
+                            if codes:
+                                actual.update(codes)
+                                scanned_values |= file.scanned
+                                _row_evidence(res, file, candidate)
         actual.update(re.findall(pattern, " ".join(row), re.I))
         if len(card_codes) != 1 or len(actual) != 1:
             res.add(
                 f"{number} {classifier}2",
                 INSUFFICIENT,
-                "Не извлечён однозначный код в карточке или в строке закупки с этим кодом ЕНС.",
+                "Не извлечён однозначный код в карточке или в строке закупки с тем же наименованием.",
             )
             continue
         expected, observed = next(iter(card_codes)), next(iter(actual))
@@ -1136,43 +1328,15 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
             f"Нужна история закупок по ОКПД2 и данные для проверки подп. {label}."
             + (" Текст подпункта в редакции не найден." if not res.epoz else ""),
         )
-    elif code == "4.2":
-        classification = Res()
-        goz = _goz(classification, note)
-        kind = _contract_kind(contract)
-        _reference(
-            res,
-            "Приказ №155к от 18.02.2025",
-            "1",
-            "Приказ изменяет типовую форму договорного письма (оферты) для закупок в рамках ГОЗ.",
-        )
-        if goz:
-            res.quotes.extend(classification.quotes)
-        if kind and contract:
-            _evidence(res, contract, kind[1])
-        if goz == "неГОЗ" or (kind and kind[0] == "Проект договора"):
-            res.add(
-                "Применимость приказа",
-                NOT_REQUIRED,
-                "По документам это не договорное письмо для закупки в рамках ГОЗ.",
-            )
-        elif goz == "ГОЗ" and kind:
-            res.add(
-                "Применимость приказа",
-                INSUFFICIENT,
-                "Приказ применяется к данному виду документа; нужны проверка версии шаблона и поэлементная сверка приложения к приказу.",
-            )
-        else:
-            res.add(
-                "Применимость приказа",
-                CLARIFY,
-                "Нужны документально подтверждённые вид договора и категория ГОЗ/неГОЗ.",
-            )
+    elif code in {"4.2", "4.3", "4.4"}:
+        _check_contract_form(res, code, note, contract)
     elif code == "4.6":
         _goz(res, note)
     elif code in {"5.1", "5.3", "5.4", "5.5", "7.1"}:
         if code in {"5.1", "5.5", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Оплата",))
+        if code == "5.1":
+            await _check_payment_appendix(ctx, res, conditions, contract)
         if code in {"5.3", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Срок поставки",))
             checked = (
@@ -1223,7 +1387,9 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         res.add(
             "Требования к запросу и связь с ответами",
             INSUFFICIENT if request else CLARIFY,
-            "Требуется полный текст п. 6.5 Приложения №5, подтверждение применимости и документы, связывающие запрос с отдельными ответами.",
+            "Нужно подтвердить применимость п. 6.5 и связать запрос с отдельными ответами."
+            if res.epoz
+            else "Пункт 6.5 Приложения №5 не найден в редакции ЕПоЗ этой проверки.",
         )
     elif code == "7.5":
         subject = _field(conditions, CONDITION_FIELDS["Предмет"])

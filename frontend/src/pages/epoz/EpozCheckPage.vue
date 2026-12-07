@@ -293,6 +293,8 @@ async function exportReport(id: number) {
             <input type="file" multiple accept=".pdf,.docx,.doc,.tif,.tiff,.png,.jpg,.jpeg" style="display: none" data-testid="check-file" @change="onPick" />
           </label>
 
+          <p class="small muted" style="margin-top: 8px">Для сверки реквизитов поставщика добавьте PDF-выписку и укажите роль «Выписка ЕГРЮЛ».</p>
+
           <table v-if="rows.length" class="tbl" style="margin-top: 12px" data-testid="check-files">
             <thead><tr><th>Файл</th><th style="width: 280px">Роль в пакете</th><th style="width: 130px">Победитель КП</th><th style="width: 40px"></th></tr></thead>
             <tbody>

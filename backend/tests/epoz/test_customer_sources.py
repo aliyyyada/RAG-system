@@ -1,9 +1,12 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from epoz.checks.customer_rules import (
     _arithmetic,
+    _check_contract_form,
+    _check_payment_appendix,
     _competition_result,
     _ens_card,
     _ledger_prices,
@@ -51,21 +54,31 @@ def test_supplier_registry_uses_only_supplied_document(with_source: bool) -> Non
         assert next(item for item in res.items if item["label"] == "КПП")["status"] == "fail"
 
 
-@pytest.mark.parametrize(("code", "expected"), [("25.73", "ok"), ("25.74", "fail")])
-def test_okved_matches_ens_code_and_not_another_purchase_row(code: str, expected: str) -> None:
+@pytest.mark.parametrize(
+    ("classifier", "canonical", "different"),
+    [
+        ("ОКВЭД2", "25.73", "25.74"),
+        ("ОКПД2", "25.73.30.000", "25.73.40.000"),
+    ],
+)
+@pytest.mark.parametrize("match", [True, False])
+def test_classifiers_join_position_by_name_without_ens_number(
+    classifier: str, canonical: str, different: str, match: bool
+) -> None:
     contract = document(
         1,
-        "| Код ЕНС | Наименование ЕНС | Ед. изм. |\n|---|---|---|\n| 1234 | Ключ | шт |",
+        "| Наименование ЕНС | Ед. изм. |\n|---|---|\n| Ключ | шт |",
         "contract",
     )
+    actual = canonical if match else different
     ledger = document(
         2,
-        f"| Код ЕНС | Товар |\n|---|---|\n| 1234 | Ключ ОКВЭД2 {code} |\n| 5678 | Другой ОКВЭД2 99.99 |",
+        f"| Товар | {classifier} |\n|---|---|\n| Ключ | {actual} |\n| Другой ключ | 99.99 |",
         "competition",
     )
     card = document(
         3,
-        "Карточка ЕНС\nКод ЕНС: 1234\nНаименование: Ключ\nБазовая единица измерения: штука\nОКВЭД2: 25.73",
+        f"Карточка ЕНС\nНаименование: Ключ\nБазовая единица измерения: шт\n{classifier}: {canonical}",
     )
     res = Res()
     _ens_card(
@@ -73,11 +86,13 @@ def test_okved_matches_ens_code_and_not_another_purchase_row(code: str, expected
         res,
         contract,
         contract.tables[0][1],
-        "1234",
         "Ключ",
     )
-    assert next(item for item in res.items if "ОКВЭД2" in item["label"])["status"] == expected
+    assert next(item for item in res.items if classifier in item["label"])["status"] == (
+        "ok" if match else "fail"
+    )
     assert next(item for item in res.items if "2.4.3" in item["label"])["status"] == "ok"
+    assert all(not item["label"].startswith("2.4.1") for item in res.items)
     assert {q["file_id"] for q in res.quotes} == {1, 2, 3}
 
 
@@ -153,3 +168,62 @@ def test_winner_name_conflict_requests_clarification() -> None:
     assert res.finish("").status == "clarify"
     assert res.items[0]["label"] == "Победитель"
     assert res.quotes[0]["file_id"] == note.id
+
+
+def test_registry_uses_org_fields_before_director_and_founders() -> None:
+    note = document(
+        1,
+        'Заключение договора на поставку с ООО "Тест", ИНН 1234567890, КПП 123456789, ОГРН 1234567890123, адрес места нахождения: г. Тест.',
+        "note",
+    )
+    source = document(
+        2,
+        "Выписка из ЕГРЮЛ\n| 1 | ИНН | 1234567890 |\n| 2 | КПП | 123456789 |\n"
+        "| 3 | ОГРН | 1234567890123 |\n| 4 | Адрес юридического лица | г. Тест. |\n"
+        "Сведения о лице, имеющем право действовать без доверенности\nИНН 999999999999",
+        "registry",
+    )
+    source.name = "Выписка ЕГРЮЛ.pdf"
+    res = Res()
+    _registry(SimpleNamespace(files=[note, source]), res, note)
+
+    assert {item["label"]: item["status"] for item in res.items} == {
+        "ИНН": "ok",
+        "КПП": "ok",
+        "ОГРН": "ok",
+        "Адрес": "ok",
+    }
+
+
+def test_goz_offer_is_compared_to_155_form_with_partial_conclusion() -> None:
+    note = document(1, "3. Закупка осуществляется в целях: ГОЗ", "note")
+    contract = document(
+        2,
+        "Договорное письмо\nНастоящее письмо считать договорным, в качестве оферты "
+        "со стороны ООО «ЧТЗ-УРАЛТРАК». "
+        "Совершение Поставщиком действий по отгрузке продукции считать акцептом оферты.",
+        "contract",
+    )
+    res = Res()
+
+    _check_contract_form(res, "4.2", note, contract)
+
+    assert res.epoz[0]["part"].startswith("Приказ №155к")
+    assert any(i["label"] == "Акцепт отгрузкой" and i["status"] == "ok" for i in res.items)
+    assert res.finish("").status == "insufficient"
+
+
+@pytest.mark.parametrize(("unit", "status"), [("календарных", "fail"), ("рабочих", "insufficient")])
+async def test_payment_appendix_requires_comparable_days(unit: str, status: str) -> None:
+    conditions = document(1, "| Код ОКПД2 | 25.73.30.000 |")
+    contract = document(2, f"Оплата в течение 31 {unit} дня с даты приёмки продукции.", "contract")
+    lookup = AsyncMock(
+        return_value={"code": "25", "days": 30, "name": "Изделия", "term": "Не более 30 дней"}
+    )
+    res = Res()
+
+    await _check_payment_appendix(SimpleNamespace(app14_limit=lookup), res, conditions, contract)
+
+    lookup.assert_awaited_once_with("25.73.30.000")
+    assert res.finish("").status == status
+    assert res.epoz[0]["label"] == "25"

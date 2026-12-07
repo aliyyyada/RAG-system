@@ -14,11 +14,16 @@ ROLES: dict[str, str] = {
     "nmc": "Расчёт НМЦ",
     "request": "Запрос КП",
     "kp": "Коммерческое предложение",
+    "registry": "Выписка ЕГРЮЛ",
     "other": "Другое",
 }
 
 # Порядок важен: «Запрос КП» должен определиться раньше, чем «КП».
 _NAME_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "registry",
+        re.compile(r"(?<![а-яё])егрюл(?![а-яё])|выписк\w*.*реестр\w* юридических лиц", re.I),
+    ),
     ("conditions", re.compile(r"основные условия закупки", re.I)),
     ("competition", re.compile(r"конкурентн\w+ лист", re.I)),
     ("request", re.compile(r"запрос", re.I)),
@@ -31,6 +36,14 @@ _NAME_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # Признаки по содержимому (начало документа): (роль, шаблон, вес)
 _TEXT_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    (
+        "registry",
+        re.compile(
+            r"выписка\s+из\s+(?:егрюл|единого\s+государственного\s+реестра\s+юридических\s+лиц)",
+            re.I,
+        ),
+        4,
+    ),
     ("competition", re.compile(r"конкурентный лист и заключение|^конкурентный лист", re.I), 4),
     ("conditions", re.compile(r"^основные условия закупки", re.I), 4),
     ("tz", re.compile(r"техническое задание", re.I), 3),
