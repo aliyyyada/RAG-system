@@ -4,6 +4,8 @@ import { api, downloadFile } from './client'
 
 export type CheckStatus = 'ok' | 'fail' | 'warn' | 'manual' | 'clarify' | 'insufficient' | 'not_required'
 
+export type ProcurementType = 'sole_supplier' | 'competitive'
+
 export interface CheckConfig {
   ready: boolean
   reason: string | null
@@ -67,7 +69,12 @@ export interface CheckRun {
   finished_at: string | null
   error: string | null
   progress: { stage?: string; done?: number; total?: number; criteria_total?: number; current?: string | null }
-  params: { customer_group?: 'I' | 'II' | null }
+  params: {
+    customer_group?: 'I' | 'II' | null
+    procurement_type?: ProcurementType | null
+    procurement_basis?: string | null
+    winner_name?: string | null
+  }
   epoz: { edition_id: number | null; title: string | null }
   files: CheckFile[]
   results: CheckResult[]

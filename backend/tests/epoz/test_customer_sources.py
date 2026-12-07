@@ -4,9 +4,11 @@ import pytest
 
 from epoz.checks.customer_rules import (
     _arithmetic,
+    _competition_result,
     _ens_card,
     _ledger_prices,
     _registry,
+    _winner_comparison,
     _winner_positions,
 )
 from epoz.checks.pkg import FileData
@@ -125,3 +127,29 @@ def test_competition_price_compares_only_the_selected_supplier_column() -> None:
         ("Объём позиции КП и листа", "ok"),
     ]
     assert {q["file_id"] for q in res.quotes} == {1, 2}
+
+
+def test_sole_supplier_still_requires_declared_competition_document() -> None:
+    note = document(1, "Пояснительная записка\nПриложения: конкурентный лист.", "note")
+    ctx = SimpleNamespace(
+        files=[note], run=SimpleNamespace(params={"procurement_type": "sole_supplier"})
+    )
+    res = Res()
+
+    _competition_result(ctx, res, note, None)
+
+    assert res.finish("").status == "fail"
+    assert res.values["available_files"][0]["file_id"] == note.id
+
+
+def test_winner_name_conflict_requests_clarification() -> None:
+    note = document(1, 'Заключение договора на поставку с ООО "Тест", ИНН 1234567890.', "note")
+    contract = document(2, 'Договор поставки\nООО "Тест"', "contract")
+    ctx = SimpleNamespace(run=SimpleNamespace(params={"winner_name": "ООО Другая компания"}))
+    res = Res()
+
+    _winner_comparison(ctx, res, contract, note)
+
+    assert res.finish("").status == "clarify"
+    assert res.items[0]["label"] == "Победитель"
+    assert res.quotes[0]["file_id"] == note.id

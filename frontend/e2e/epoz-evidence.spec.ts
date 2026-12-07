@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { loginAs } from './helpers'
 
-test('ЕПоЗ показывает два документа с выделенными фрагментами и выгружает Excel', async ({ page }) => {
+test('ЕПоЗ переключает документы с выделенными фрагментами и выгружает Excel', async ({ page }) => {
   await page.route('**/api/auth/me', async route => {
     const response = await route.fetch()
     const user = await response.json()
@@ -18,12 +18,15 @@ test('ЕПоЗ показывает два документа с выделен�
   }))
   await page.route('**/api/checks/current', route => route.fulfill({
     json: { run: {
-      id: 21, status: 'done', created_at: '2026-11-23T12:00:00Z', params: { customer_group: 'I' },
+      id: 21, status: 'done', created_at: '2026-11-23T12:00:00Z', params: { customer_group: 'I', procurement_type: 'sole_supplier', winner_name: 'ООО Тест' },
       progress: {}, epoz: { edition_id: 1 }, files,
-      counts: { ok: 0, fail: 1, warn: 0, manual: 0 },
+      counts: { ok: 1, fail: 1, warn: 0, manual: 0 },
       results: [{ code: '7.4', block: 7, block_title: 'Сверка', title: 'Количество', status: 'fail',
         summary: 'Разные количества', description: 'Количество должно совпадать',
         items: [], quotes, epoz: [], values: {},
+      }, { code: '7.5', block: 7, block_title: 'Сверка', title: 'Полнота', status: 'ok',
+        summary: 'Документы в наличии', description: 'Проверить наличие документов',
+        items: [], quotes: [], epoz: [], values: {},
       }],
     } },
   }))
@@ -38,9 +41,15 @@ test('ЕПоЗ показывает два документа с выделен�
   await loginAs(page, 'T-0004')
   await page.goto('/epoz-check')
   await page.getByTestId('check-open').click()
+  await expect(page.getByTestId('check-result')).toContainText('Единственный поставщик')
+  await expect(page.getByTestId('check-result')).toContainText('ООО Тест')
+  await expect(page.getByTestId('crit-7.5')).toBeVisible()
+  await page.getByLabel('Только замечания').check()
+  await expect(page.getByTestId('crit-7.5')).toHaveCount(0)
   await page.getByTestId('crit-7.4').getByRole('button', { name: /7\.4/ }).click()
   const evidence = page.getByRole('complementary', { name: 'Документы по пункту отчёта' })
   for (const quote of quotes) {
+    await evidence.getByRole('button', { name: quote.file, exact: true }).click()
     const panel = evidence.getByRole('article').filter({ hasText: quote.file })
     await expect(panel.locator('pre mark')).toHaveText(quote.text)
     await expect(panel.locator('pre')).toContainText('Начало документа')

@@ -13,7 +13,7 @@ import asyncio
 import json
 import shutil
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, Response
@@ -124,6 +124,9 @@ async def start_check(
     files: Annotated[list[UploadFile], File(description="Файлы пакета")],
     roles: Annotated[list[str], Form(description="Роль каждого файла в том же порядке")],
     winner: Annotated[int, Form(description="Номер файла-победителя КП (с нуля) или -1")] = -1,
+    procurement_type: Annotated[Literal["sole_supplier", "competitive"] | None, Form()] = None,
+    winner_name: Annotated[str, Form(max_length=250)] = "",
+    procurement_basis: Annotated[str, Form(max_length=250)] = "",
 ) -> dict[str, Any]:
     user = principal.user
     assert user is not None
@@ -151,7 +154,13 @@ async def start_check(
         user_id=user.id,
         session_id=principal.session_id,
         status="queued",
-        params={"customer_group": await service.customer_group(session), "profile": PROFILE},
+        params={
+            "customer_group": await service.customer_group(session),
+            "profile": PROFILE,
+            "procurement_type": procurement_type,
+            "procurement_basis": procurement_basis.strip() or None,
+            "winner_name": winner_name.strip() or None,
+        },
         epoz_edition_id=(await loader.get_active(session)).id,  # type: ignore[union-attr]
     )
     session.add(run)

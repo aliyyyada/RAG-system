@@ -6,7 +6,7 @@ import CheckEvidence from './CheckEvidence.vue'
 import AppDialog from '@/components/ui/AppDialog.vue'
 import FormError from '@/components/ui/FormError.vue'
 import { ApiError } from '@/api/client'
-import { checkApi, type CheckConfig, type CheckQuote, type CheckResult, type CheckRun, type CheckStatus } from '@/api/epozCheck'
+import { checkApi, type CheckConfig, type CheckResult, type CheckRun, type CheckStatus, type ProcurementType } from '@/api/epozCheck'
 import { formatDateTime } from '@/utils/format'
 
 // Проверка закупочного пакета по ЕПоЗ. Пользователь загружает файлы, у каждого видна роль
@@ -22,6 +22,13 @@ let seq = 1
 const cfg = ref<CheckConfig | null>(null)
 const rows = ref<Row[]>([])
 const winnerKey = ref<number | null>(null)
+const procurementType = ref<ProcurementType | ''>('')
+const winnerName = ref('')
+const procurementBasis = ref('')
+const procurementLabels: Record<ProcurementType, string> = {
+  sole_supplier: 'Единственный поставщик',
+  competitive: 'Конкурентная закупка',
+}
 const run = ref<CheckRun | null>(null)
 const error = ref<string | null>(null)
 const busy = ref(false)
@@ -29,7 +36,7 @@ const dragging = ref(false)
 const showResults = ref(false)
 const onlyIssues = ref(false)
 const openCode = ref<string | null>(null)
-const focusedQuote = ref<CheckQuote | null>(null)
+const evidenceFileId = ref<number | null>(null)
 let timer: number | undefined
 
 const STATUS = {
@@ -138,9 +145,18 @@ async function start() {
       form.append('roles', r.role)
     })
     form.append('winner', String(rows.value.findIndex((r) => r.key === winnerKey.value)))
+    if (procurementType.value) form.append('procurement_type', procurementType.value)
+    form.append('winner_name', winnerName.value.trim())
+    form.append('procurement_basis', procurementBasis.value.trim())
     run.value = await checkApi.start(form)
+    openCode.value = null
+    evidenceFileId.value = null
+    onlyIssues.value = false
     rows.value = []
     winnerKey.value = null
+    procurementType.value = ''
+    winnerName.value = ''
+    procurementBasis.value = ''
     showResults.value = false
     schedule()
   } catch (e) {
@@ -173,36 +189,50 @@ const blocks = computed(() => {
   }
   return out
 })
-const toggle = (code: string) => {
-  downloadError.value = null
-  focusedQuote.value = null
-  openCode.value = openCode.value === code ? null : code
-}
-async function downloadQuote(r: CheckRun, q: CheckQuote) {
-  if (q.file_id === undefined) return
-  try {
-    await checkApi.download(r.id, q.file_id, q.file)
-  } catch (e) {
-    downloadError.value = e instanceof Error ? e.message : 'Не удалось скачать файл'
-  }
+const reportCounts = computed(() => {
+  const counts = run.value?.counts
+  if (!counts) return []
+  return [
+    { status: 'ok', count: counts.ok },
+    { status: 'fail', count: counts.fail },
+    { status: 'warn', count: counts.warn },
+    { status: 'insufficient', count: (counts.insufficient ?? 0) + (counts.clarify ?? 0) + (counts.manual ?? 0) },
+    { status: 'not_required', count: counts.not_required ?? 0 },
+  ] as const
+})
+const statusForReport = (status: CheckStatus | null) =>
+  st(status === 'manual' || status === 'clarify' ? 'insufficient' : status)
+const winnerLabel = computed(() => {
+  const current = run.value
+  const file = current?.files.find(f => f.is_winner)
+  const supplier = file?.data.supplier
+  return current?.params.winner_name || (typeof supplier === 'string' && supplier) || file?.name || 'Не указан'
+})
+const selectedResult = computed(() => blocks.value.flatMap(b => b.items).find(r => r.code === openCode.value))
+function toggle(code: string) {
+  evidenceFileId.value = null
+  openCode.value = selectedResult.value?.code === code ? null : code
 }
 const evidence = computed(() => {
   const current = run.value
-  const result = current?.results.find(r => r.code === openCode.value)
+  const result = selectedResult.value
   if (!current || !result) return []
   const findings = result.items.filter(item => item.status === 'fail').flatMap(item => item.quote ? [item.quote] : [])
-  const quotes = [
-    ...(focusedQuote.value ? [focusedQuote.value] : []),
-    ...findings, ...result.quotes, ...result.items.flatMap(item => item.quote ? [item.quote] : []),
-  ]
+  const quotes = [...findings, ...result.quotes, ...result.items.flatMap(item => item.quote ? [item.quote] : [])]
   return current.files.flatMap(file => {
     const matches = quotes.filter(q => q.file_id === file.id || (
       q.file_id === undefined && q.file === file.name && current.files.filter(f => f.name === q.file).length === 1
     ))
     const unique = [...new Map(matches.map(q => [JSON.stringify([q.page, q.text]), q])).values()]
-    return unique.length ? [{ file, quotes: unique }] : []
+    const available = result.values.available_files?.some(f => f.file_id === file.id)
+    return unique.length || available ? [{ file, quotes: unique }] : []
   })
 })
+const activeEvidence = computed(() =>
+  evidence.value.find(entry => entry.file.id === evidenceFileId.value)
+    ?? evidence.value.find(entry => entry.quotes.length)
+    ?? evidence.value[0],
+)
 const exportBusy = ref(false)
 const exportError = ref('')
 async function exportReport(id: number) {
@@ -216,10 +246,6 @@ async function exportReport(id: number) {
     exportBusy.value = false
   }
 }
-const downloadError = ref<string | null>(null)
-const locationText = (q: CheckQuote) =>
-  [q.page ? `стр. ${q.page}` : '', q.section, q.point ? `п. ${q.point}` : ''].filter(Boolean).join(', ')
-
 </script>
 
 <template>
@@ -235,17 +261,29 @@ const locationText = (q: CheckQuote) =>
     <StateBlock v-if="cfg && !cfg.ready" icon="lock" tone="warn" title="Проверка сейчас недоступна" :text="cfg.reason ?? ''" />
 
     <template v-else-if="cfg">
-      <div v-if="!cfg.customer_group" class="alert a-warn" style="margin-bottom: 12px">
-        <AppIcon name="warn" />
-        <div>Администратор не задал группу заказчика: срок оплаты по Положению будет отмечен «Нужна ручная проверка».</div>
-      </div>
-
       <div class="card" style="margin-bottom: 16px">
         <div class="card-h">
           <h3 class="grow">Пакет документов</h3>
           <span class="small muted">Файлы видны только вам и удаляются при выходе из системы</span>
         </div>
         <div class="card-b">
+          <div class="procurement-fields">
+            <label>
+              Тип закупки
+              <select v-model="procurementType" class="select">
+                <option value="">Не указан</option>
+                <option v-for="(label, value) in procurementLabels" :key="value" :value="value">{{ label }}</option>
+              </select>
+            </label>
+            <label>
+              Победитель или выбранный поставщик
+              <input v-model="winnerName" class="select" type="text" maxlength="250" placeholder="Название организации" />
+            </label>
+            <label>
+              Основание закупки
+              <input v-model="procurementBasis" class="select" type="text" maxlength="250" placeholder="Например, п. 6.6.2(39) ЕПоЗ" />
+            </label>
+          </div>
           <label class="dropzone" :class="{ on: dragging }" data-testid="check-drop" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="onDrop">
             <AppIcon name="down" />
             <div>
@@ -286,13 +324,15 @@ const locationText = (q: CheckQuote) =>
 
       <div v-if="run" class="card" data-testid="check-run">
         <div class="card-h">
-          <h3 class="grow">Ход проверки</h3>
+          <h3 class="grow">{{ run.status === 'done' ? 'Последняя проверка' : 'Ход проверки' }}</h3>
           <span class="small muted">{{ formatDateTime(run.created_at) }}</span>
         </div>
         <div class="card-b">
-          <div class="progress" :class="{ ok: run.status === 'done' }" style="margin-bottom: 8px"><i :style="{ width: percent + '%' }"></i></div>
-          <div class="small" style="margin-bottom: 12px" data-testid="check-stage">{{ stageText }} · {{ percent }}%</div>
+          <div v-if="run.status !== 'done'" class="progress" style="margin-bottom: 8px"><i :style="{ width: percent + '%' }"></i></div>
+          <div class="small" style="margin-bottom: 12px" data-testid="check-stage">{{ stageText }}<template v-if="run.status !== 'done'"> · {{ percent }}%</template></div>
           <FormError :message="run.error" />
+          <details class="file-details" :open="run.status !== 'done'">
+            <summary>Обработка файлов</summary>
           <table class="tbl" style="margin-bottom: 14px">
             <thead><tr><th>Файл</th><th>Роль</th><th>Что распознано</th></tr></thead>
             <tbody>
@@ -315,17 +355,9 @@ const locationText = (q: CheckQuote) =>
               </tr>
             </tbody>
           </table>
+          </details>
           <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center">
             <button class="btn btn-primary" type="button" data-testid="check-open" :disabled="!run.results.some((r) => r.status)" @click="showResults = true">Показать результат</button>
-            <span v-if="run.results.some((r) => r.status)" class="small">
-              <span class="badge b-ok">{{ run.counts.ok }}</span> соответствует
-              <span class="badge b-warn">{{ run.counts.warn }}</span> внимание
-              <span class="badge b-danger">{{ run.counts.fail }}</span> не соответствует
-              <span class="badge b-info">{{ run.counts.manual }}</span> вручную
-              <template v-for="s in (['clarify', 'insufficient', 'not_required'] as const)" :key="s">
-                <span v-if="run.counts[s]" class="badge" :class="st(s).cls">{{ run.counts[s] }} {{ st(s).text }}</span>
-              </template>
-            </span>
             <span class="grow"></span>
             <button class="btn btn-secondary btn-sm" type="button" :disabled="busy" @click="clear">Очистить данные</button>
           </div>
@@ -333,91 +365,111 @@ const locationText = (q: CheckQuote) =>
       </div>
     </template>
 
-    <AppDialog v-if="run" v-model:open="showResults" title="Результат проверки" :description="`Пунктов проверки: ${run.results.length}`" :width="openCode ? 'min(1500px, 96vw)' : '720px'">
-      <div data-testid="check-result" class="report-layout" :class="{ split: openCode }">
-        <div class="report-list">
-        <div class="small muted" style="margin-bottom: 8px">
-          Проверено для заказчика {{ run.params.customer_group ? run.params.customer_group + ' группы' : '(группа не задана)' }}
-          · редакция ЕПоЗ №{{ run.epoz.edition_id }}. Результат рекомендательный: решение принимает специалист.
+    <AppDialog v-if="run" v-model:open="showResults" title="Результат проверки" description="Итоги по критериям и документы с доказательствами" width="min(1440px, 96vw)">
+      <div data-testid="check-result">
+        <div class="report-header">
+          <dl class="report-meta small">
+            <div><dt class="muted">Победитель</dt><dd>{{ winnerLabel }}</dd></div>
+            <div><dt class="muted">Тип закупки</dt><dd>{{ run.params.procurement_type ? procurementLabels[run.params.procurement_type] : 'Не указан' }}</dd></div>
+            <div><dt class="muted">Группа заказчика</dt><dd>{{ run.params.customer_group ?? 'Не задана' }}</dd></div>
+            <div v-if="run.params.procurement_basis"><dt class="muted">Основание</dt><dd>{{ run.params.procurement_basis }}</dd></div>
+          </dl>
+          <div class="report-counts" aria-label="Итоги по статусам">
+            <span v-for="{ status, count } in reportCounts" :key="status" class="badge" :class="st(status).cls">
+              {{ count }} {{ st(status).text }}
+            </span>
+          </div>
+          <label class="report-filter small"><input v-model="onlyIssues" type="checkbox" /> Только замечания</label>
         </div>
-        <div style="display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 10px">
-          <span class="badge b-ok">{{ run.counts.ok }} соответствует</span>
-          <span class="badge b-warn">{{ run.counts.warn }} требует внимания</span>
-          <span class="badge b-danger">{{ run.counts.fail }} не соответствует</span>
-          <span class="badge b-info">{{ run.counts.manual }} ручная проверка</span>
-          <template v-for="s in (['clarify', 'insufficient', 'not_required'] as const)" :key="s">
-            <span v-if="run.counts[s]" class="badge" :class="st(s).cls">{{ run.counts[s] }} {{ st(s).text }}</span>
-          </template>
-          <label class="small" style="margin-left: auto"><input v-model="onlyIssues" type="checkbox" /> только замечания</label>
-        </div>
-        <section v-for="b in blocks" :key="b.block" style="margin-bottom: 14px">
-          <h4 style="margin-bottom: 6px">Блок {{ b.block }}. {{ b.title }}</h4>
-          <div v-for="r in b.items" :key="r.code" class="crit" :data-testid="'crit-' + r.code">
-            <button class="crit-h" type="button" :aria-expanded="openCode === r.code" @click="toggle(r.code)">
-              <span class="badge" :class="st(r.status).cls">{{ st(r.status).icon }} {{ st(r.status).text }}</span>
-              <span class="grow"><b>{{ r.code }}</b> {{ r.title }}<span class="small muted" style="display: block">{{ r.summary }}</span></span>
-              <AppIcon name="down" />
-            </button>
-            <div v-if="openCode === r.code" class="crit-b">
-              <p v-if="downloadError" class="small" role="alert">{{ downloadError }}</p>
-              <p v-if="r.description" class="small"><b>Требование</b> {{ r.description }}</p>
-              <ul v-if="r.values.available_files" class="small">
-                <li v-for="f in r.values.available_files" :key="f.file_id">
-                  <button type="button" class="btn btn-secondary" @click="downloadQuote(run, { ...f, page: null, text: '' })">{{ f.file }}</button>
-                  {{ f.parse_status === 'done' ? 'прочитан' : 'не прочитан' }}
-                </li>
-              </ul>
-              <div v-for="(i, n) in r.items" :key="n" class="small" style="margin-bottom: 6px">
-                <span class="badge" :class="st(i.status).cls">{{ st(i.status).icon }} {{ st(i.status).text }}</span>
-                <b> {{ i.label }}</b><span v-if="i.note">: {{ i.note }}</span>
-                <div v-if="i.quote" class="muted" style="margin-left: 26px"><template v-if="i.quote.text">«{{ i.quote.text }}» — </template> <button v-if="i.quote.file_id !== undefined" type="button" class="btn btn-secondary" @click="focusedQuote = i.quote">{{ i.quote.file }}</button><template v-else>{{ i.quote.file }}</template><span v-if="locationText(i.quote)">, {{ locationText(i.quote) }}</span></div>
-              </div>
-              <div v-for="(q, n) in r.quotes" :key="n" class="small muted"><template v-if="q.text">«{{ q.text }}» — </template> <button v-if="q.file_id !== undefined" type="button" class="btn btn-secondary" @click="focusedQuote = q">{{ q.file }}</button><template v-else>{{ q.file }}</template><span v-if="locationText(q)">, {{ locationText(q) }}</span></div>
-              <div v-if="r.epoz.length" class="epoz-box">
-                <div class="small"><b>Что говорит ЕПоЗ</b></div>
-                <div v-for="e in r.epoz" :key="e.part + e.label" class="small muted">
-                  {{ e.part_title }}, п. {{ e.label }}: {{ e.text }}
+        <div class="report-layout">
+          <div class="report-list">
+            <section v-for="b in blocks" :key="b.block" class="report-block">
+              <h4>Блок {{ b.block }}. {{ b.title }}</h4>
+              <div v-for="r in b.items" :key="r.code" class="crit" :data-testid="'crit-' + r.code">
+                <button class="crit-h" type="button" :aria-expanded="selectedResult?.code === r.code" @click="toggle(r.code)">
+                  <span class="crit-title">{{ r.code }} {{ r.title }}</span>
+                  <span class="badge" :class="statusForReport(r.status).cls">{{ statusForReport(r.status).text }}</span>
+                  <span v-if="r.summary" class="crit-summary small">{{ r.summary }}</span>
+                </button>
+                <div v-if="selectedResult?.code === r.code" class="crit-b small">
+                  <p v-if="r.description"><b>Требование.</b> {{ r.description }}</p>
+                  <details v-if="r.items.length || r.epoz.length" class="rule-details">
+                    <summary>Детали проверки</summary>
+                    <ul v-if="r.items.length">
+                      <li v-for="(item, index) in r.items" :key="index">
+                        <b>{{ item.label }}</b> · {{ st(item.status).text }}<template v-if="item.note">. {{ item.note }}</template>
+                      </li>
+                    </ul>
+                    <ul v-if="r.epoz.length">
+                      <li v-for="ref in r.epoz" :key="ref.part + ref.label">
+                        {{ ref.part_title }}, п. {{ ref.label }}. {{ ref.text }}
+                      </li>
+                    </ul>
+                  </details>
                 </div>
               </div>
-            </div>
+            </section>
+            <p v-if="!blocks.length" class="small muted">Замечаний нет.</p>
           </div>
-        </section>
-        <p v-if="!blocks.length" class="small muted">Замечаний нет.</p>
+          <aside class="report-evidence" aria-label="Документы по пункту отчёта">
+            <template v-if="selectedResult">
+              <h4>Документы по пункту {{ selectedResult.code }}</h4>
+              <div v-if="evidence.length > 1" class="document-picker" aria-label="Выбор документа">
+                <button v-for="entry in evidence" :key="entry.file.id" type="button" class="btn btn-secondary btn-sm"
+                  :aria-pressed="activeEvidence?.file.id === entry.file.id" @click="evidenceFileId = entry.file.id">
+                  {{ entry.file.name }}
+                </button>
+              </div>
+              <CheckEvidence v-if="activeEvidence" :key="`${run.id}-${selectedResult.code}-${activeEvidence.file.id}`"
+                :run-id="run.id" :file="activeEvidence.file" :quotes="activeEvidence.quotes" />
+              <p v-else class="small muted">К этому пункту не приложены фрагменты документов.</p>
+            </template>
+            <p v-else class="report-empty muted">Выберите пункт, чтобы открыть документ и доказательства.</p>
+          </aside>
         </div>
-        <aside v-if="openCode" class="report-evidence" aria-label="Документы по пункту отчёта">
-          <h4>Документы по пункту {{ openCode }}</h4>
-          <div v-if="evidence.length" class="evidence-grid" :class="{ multiple: evidence.length > 1 }">
-            <CheckEvidence v-for="entry in evidence" :key="`${run.id}-${openCode}-${entry.file.id}`" :run-id="run.id" :file="entry.file" :quotes="entry.quotes" />
-          </div>
-          <p v-else class="small muted">У пункта нет привязанных фрагментов документов.</p>
-        </aside>
       </div>
       <template #footer>
         <span v-if="exportError" class="small" role="alert">{{ exportError }}</span>
         <button class="btn btn-secondary" type="button" :disabled="exportBusy || !run.results.some(r => r.status)" @click="exportReport(run.id)">Скачать Excel</button>
         <button class="btn btn-secondary" type="button" @click="showResults = false">Закрыть</button>
-        <button class="btn btn-secondary" type="button" @click="clear">Очистить данные</button>
       </template>
     </AppDialog>
   </div>
 </template>
 
 <style scoped>
-.report-layout.split { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr); gap: 16px; }
-.report-layout.split > * { min-width: 0; max-height: 65vh; overflow: auto; }
-.report-evidence h4 { margin: 0 0 8px; }
-.evidence-grid { display: grid; gap: 10px; }
-.evidence-grid.multiple { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.procurement-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.procurement-fields label { display: grid; gap: 5px; }
+.file-details { margin-bottom: 14px; }
+summary { cursor: pointer; }
+.report-header { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 12px 24px; padding-bottom: 16px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+.report-meta { display: grid; gap: 3px; margin: 0; overflow-wrap: anywhere; }
+.report-meta div { display: flex; gap: 8px; }
+.report-meta dd { margin: 0; font-weight: 600; }
+.report-counts { display: flex; flex: 1; align-self: center; flex-wrap: wrap; gap: 6px; }
+.report-filter { align-self: center; white-space: nowrap; }
+.report-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 22px; }
+.report-list { min-width: 0; max-height: 60vh; overflow: auto; padding-right: 12px; border-right: 1px solid var(--line); }
+.report-block + .report-block { margin-top: 20px; }
+.report-block h4, .report-evidence h4 { margin: 0 0 8px; }
+.report-evidence { min-width: 0; }
+.report-empty { display: grid; place-items: center; min-height: 260px; margin: 0; padding: 16px; text-align: center; background: var(--surface-2); }
+.document-picker { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.document-picker button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.document-picker button[aria-pressed="true"] { border-color: var(--accent); background: var(--surface-2); }
 @media (max-width: 800px) {
-  .report-layout.split, .evidence-grid.multiple { grid-template-columns: minmax(0, 1fr); }
-  .report-layout.split > * { max-height: none; }
+  .report-layout { grid-template-columns: minmax(0, 1fr); }
+  .report-list { max-height: 40vh; border-right: 0; }
 }
 
 .dropzone { display: flex; gap: 14px; align-items: center; padding: 18px 20px; border: 2px dashed var(--line-strong); border-radius: var(--radius); cursor: pointer; background: var(--surface-2); }
 .dropzone.on, .dropzone:hover { border-color: var(--accent); background: #fff; }
 .crit { border: 1px solid var(--line); margin-bottom: 6px; }
-.crit-h { width: 100%; display: flex; gap: 12px; align-items: center; padding: 8px 12px; background: #fff; border: 0; text-align: left; cursor: pointer; }
+.crit-h { width: 100%; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: flex-start; padding: 8px 12px; background: #fff; border: 0; text-align: left; cursor: pointer; }
 .crit-h:hover { background: var(--surface-2); }
 .crit-b { padding: 10px 14px 12px; border-top: 1px solid var(--line); background: var(--surface-2); }
-.epoz-box { margin-top: 10px; padding: 8px 10px; background: #fff; border-left: 3px solid var(--accent); }
+.crit-title { flex: 1 1 150px; font-weight: 600; }
+.crit-summary { flex: 1 1 100%; }
+.crit-b p { margin: 0 0 6px; }
+.rule-details ul { padding-left: 18px; }
 </style>

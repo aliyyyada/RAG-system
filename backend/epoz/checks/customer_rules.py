@@ -223,15 +223,25 @@ def _competition_result(
     mention = declared and _match(r"конкурентный лист[^;\n]*", declared.group("list"))
     if mention and note:
         _evidence(res, note, mention.group(0))
-    _missing(
-        ctx,
-        res,
-        "Конкурентный лист",
-        "В перечне приложений указан конкурентный лист, среди доступных файлов лист не обнаружен."
-        if mention
-        else "Уточните обязательность конкурентного листа по применимой методике и наличие его внутри приложений.",
-        bool(mention),
+    if mention:
+        _missing(
+            ctx,
+            res,
+            "Конкурентный лист",
+            "В перечне приложений указан конкурентный лист, среди доступных файлов лист не обнаружен.",
+            True,
+        )
+        return
+    message = (
+        "Уточните обязательность конкурентного листа по применимой методике "
+        "и наличие его внутри приложений."
     )
+    if (ctx.run.params or {}).get("procurement_type") == "sole_supplier":
+        message = (
+            "Указан единственный поставщик. Подтвердите по основанию закупки "
+            "и методике расчёта НМЦ, требуется ли конкурентный лист."
+        )
+    _missing(ctx, res, "Конкурентный лист", message)
 
 
 def _quantity(value: str, unit: str) -> tuple[Decimal, str] | None:
@@ -705,12 +715,19 @@ def _ens_card(
         )
 
 
-def _threshold(res: Res, note: FileData | None, competition: FileData | None, code: str) -> None:
+def _threshold(
+    ctx: Ctx, res: Res, note: FileData | None, competition: FileData | None, code: str
+) -> None:
     basis = note and _match(r"6\.6\.2\s*\(\s*39\s*\)", note.text)
     if not note or not basis:
-        res.add(
-            "Методика НМЦ", CLARIFY, "Нужно установить основание закупки и применимую методику."
-        )
+        declared_basis = (ctx.run.params or {}).get("procurement_basis")
+        message = "Нужно установить основание закупки и применимую методику."
+        if declared_basis:
+            message = (
+                f"При загрузке указано основание «{declared_basis}». "
+                "Нужно подтвердить его по документам и определить применимую методику НМЦ."
+            )
+        res.add("Методика НМЦ", CLARIFY, message)
         return
     _evidence(res, note, basis.group(0))
     _reference(
@@ -985,6 +1002,17 @@ def _winner_comparison(
         return
     company, inn = supplier.groups()
     _evidence(res, note, inn)
+    winner_name = (ctx.run.params or {}).get("winner_name")
+    if winner_name:
+        declared_name = re.sub(r"^(?:ООО|АО|ПАО|ИП)\b\s*", "", winner_name, flags=re.I)
+        if _org_key(declared_name) != _org_key(company):
+            res.add(
+                "Победитель",
+                CLARIFY,
+                f"При загрузке указан «{winner_name}», в записке найден «{company}». "
+                "Уточните, чьё КП сверять с договором.",
+            )
+            return
     _evidence(res, contract, company)
     offers = [f for f in ctx.role("kp") if f.ok]
     marked = [offer for offer in offers if offer.is_winner]
@@ -1170,7 +1198,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
     elif code in {"5.7", "7.4"}:
         _winner_comparison(ctx, res, contract, note)
     elif code in {"1.4", "6.4", "6.5"}:
-        _threshold(res, note, competition, code)
+        _threshold(ctx, res, note, competition, code)
     elif code == "6.1":
         res.epoz = await ctx.cite([("app5", "6.5")])
         pattern = r"(?:прошу|просим)[^\n]{0,150}(?:направить|предоставить)[^\n]{0,50}(?:коммерческое|ценовое) предложение"
