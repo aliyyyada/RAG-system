@@ -168,6 +168,7 @@ class Ollama:
         *,
         max_tokens: int,
         model: str | None = None,
+        num_ctx: int | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         """Ответ модели строго по JSON-схеме (structured outputs Ollama: поле `format`).
 
@@ -180,7 +181,11 @@ class Ollama:
             "messages": messages,
             "stream": False,
             "format": schema,
-            "options": {"num_ctx": s.llm_num_ctx, "temperature": 0, "num_predict": max_tokens},
+            "options": {
+                "num_ctx": num_ctx if num_ctx is not None else s.llm_num_ctx,
+                "temperature": 0,
+                "num_predict": max_tokens,
+            },
         }
         if name.startswith("qwen3"):
             body["think"] = False

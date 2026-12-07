@@ -639,3 +639,72 @@ async def test_customer_compares_linked_quantities_in_compatible_units(
         assert result["status"] == "fail"
         assert "1.7 кг" in quantity["note"]
         assert {q["file"] for q in result["quotes"]} == {note.name, contract.name}
+
+
+@pytest.mark.db
+async def test_customer_delivery_pilot_uses_ollama_and_saves_verified_quotes(
+    client: httpx.AsyncClient,
+    check_env: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from docx import Document
+
+    from app.llm import ollama
+
+    monkeypatch.setattr(api, "PROFILE", PROFILE)
+    monkeypatch.setattr(get_settings(), "epoz_use_llm", True)
+    monkeypatch.setattr(get_settings(), "epoz_customer_use_llm", True)
+    conditions = "Место поставки — склад заказчика."
+    contract = "Место поставки — склад поставщика."
+    files = {}
+    for filename, title, quote in (
+        ("Основные условия закупки.docx", "Основные условия закупки", conditions),
+        ("Договор.docx", "Договор поставки №1", contract),
+    ):
+        path = tmp_path / filename
+        doc = Document()
+        doc.add_paragraph(title)
+        doc.add_paragraph(quote)
+        doc.save(path)
+        files[filename] = path
+
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        assert request.url.path.endswith("/api/chat")
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "criterion": "5.3",
+                            "verdict": "difference",
+                            "explanation": "Указаны разные склады.",
+                            "conditions_quote": conditions,
+                            "contract_quote": contract,
+                        }
+                    )
+                },
+                "prompt_eval_count": 622,
+                "eval_count": 86,
+            },
+        )
+
+    monkeypatch.setattr(ollama, "_transport_override", httpx.MockTransport(respond))
+    run = await _run(client, check_env["member"], files, winner=None)
+    assert len(requests) == 1
+    assert requests[0]["model"] == "qwen3:4b"
+    assert requests[0]["options"]["num_ctx"] == 4096
+    assert requests[0]["think"] is False
+    result = _by_code(run)["5.3"]
+    assert result["status"] == "warn"
+    assert result["model"] == "qwen3:4b"
+    assert result["values"]["model_review"]["prompt_eval_count"] == 622
+    assert {(q["file"], q["text"]) for q in result["quotes"]} == set(
+        zip(files, (conditions, contract), strict=True)
+    )

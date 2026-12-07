@@ -327,7 +327,7 @@ async def rule_1_2(ctx: Ctx) -> Res:
             f"совпадение по смыслу слов: {round(ov * 100)}%",
         )
     elif ov >= 0.2:
-        data, ms = await ask_json(
+        data, ms, _ = await ask_json(
             ctx.settings,
             "Ты проверяешь закупочный пакет. Скажи, относится ли договор к тому же предмету, что и техническое задание. "
             "Отвечай только JSON.",
@@ -583,7 +583,7 @@ async def rule_2_2(ctx: Ctx) -> Res:
     clauses = await loader.get_clauses(ctx.session, "main", "10.3")
     if clauses:
         norm10_3 = "\n".join(norm_ws(c.text) for c in clauses)[:3500]
-        data, ms = await ask_json(
+        data, ms, _ = await ask_json(
             ctx.settings,
             "Ты проверяешь техническое задание на соответствие требованиям ЕПоЗ (раздел 10.3). "
             "Найди нарушения и процитируй точный фрагмент ТЗ дословно. Если нарушений нет, верни пустой список. Отвечай только JSON.",

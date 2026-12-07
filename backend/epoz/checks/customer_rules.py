@@ -7,6 +7,7 @@ from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
+from epoz.checks.customer_llm import compare_delivery
 from epoz.checks.extract import payment_days
 from epoz.checks.pkg import FileData
 from epoz.checks.rules import CLARIFY, FAIL, INSUFFICIENT, NOT_REQUIRED, OK, Ctx, Res
@@ -1174,11 +1175,19 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
             _compare_conditions(res, conditions, contract, ("Оплата",))
         if code in {"5.3", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Срок поставки",))
-            res.add(
-                "Место и порядок поставки",
-                INSUFFICIENT,
-                "Нужно сопоставить согласованное место, сторону, несущую расходы, и порядок передачи.",
+            checked = (
+                code == "5.3"
+                and conditions is not None
+                and contract is not None
+                and conditions.id != contract.id
+                and await compare_delivery(ctx.settings, res, conditions, contract)
             )
+            if not checked:
+                res.add(
+                    "Место и порядок поставки",
+                    INSUFFICIENT,
+                    "Нужно сопоставить согласованное место, сторону, несущую расходы, и порядок передачи.",
+                )
         if code in {"5.4", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Срок исполнения",))
         if code in {"5.1", "5.3", "5.5"}:

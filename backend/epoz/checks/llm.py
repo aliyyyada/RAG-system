@@ -33,10 +33,12 @@ async def ask_json(
     schema: dict[str, Any],
     *,
     max_tokens: int = 400,
-) -> tuple[dict[str, Any] | None, int]:
-    """Ответ модели по JSON-схеме и время в мс; (None, 0) — модели нет или она не ответила."""
+    model: str | None = None,
+    num_ctx: int | None = None,
+) -> tuple[dict[str, Any] | None, int, dict[str, Any]]:
+    """Ответ по JSON-схеме, время в мс и статистика Ollama."""
     if not settings.epoz_use_llm:
-        return None, 0
+        return None, 0, {}
     queue = LlmQueue(PRIORITY_CHECK, settings.llm_queue_stale_seconds)
     try:
         await queue.enter()
@@ -45,14 +47,20 @@ async def ask_json(
         t0 = time.perf_counter()
         async with get_engine().connect() as conn, user_llm_activity(conn):
             async with Ollama(settings) as client:
-                data, _stats = await client.chat_json(
+                data, stats = await client.chat_json(
                     [{"role": "system", "content": system}, {"role": "user", "content": user}],
                     schema,
                     max_tokens=max_tokens,
+                    model=model,
+                    num_ctx=num_ctx,
                 )
-        return (data if isinstance(data, dict) else None), int((time.perf_counter() - t0) * 1000)
+        return (
+            (data if isinstance(data, dict) else None),
+            int((time.perf_counter() - t0) * 1000),
+            stats,
+        )
     except OllamaError as exc:
         log.warning("Проверка ЕПоЗ: модель не ответила: %s", exc)
-        return None, 0
+        return None, 0, {}
     finally:
         await queue.leave()

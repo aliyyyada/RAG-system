@@ -193,6 +193,9 @@ class Settings(BaseSettings):
     # Критерии, где нужен смысл (соответствие ТЗ пункту 10.3, предмет договора), используют модель;
     # false — только правила (критерии отвечают «нужна ручная проверка»).
     epoz_use_llm: bool = True
+    epoz_customer_use_llm: bool = False
+    epoz_customer_llm_model: str = "qwen3:4b"
+    epoz_customer_llm_num_ctx: int = Field(default=4096, ge=4096, le=8192)
     # Проверка живёт, пока жива сессия входа, и не дольше этого простоя (минут без обращений).
     check_idle_minutes: int = Field(default=120, ge=5, le=24 * 60)
     check_max_files: int = Field(default=20, ge=1, le=100)
