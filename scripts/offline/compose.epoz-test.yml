@@ -1,5 +1,6 @@
 # Use with the original docker-compose.yml as the first Compose file.
 x-test-backend: &test-backend
+  pull_policy: never
   volumes:
     - type: bind
       source: ${EPOZ_TEST_UPDATE_DIR:-./epoz-test-update}/backend
@@ -9,10 +10,18 @@ x-test-backend: &test-backend
         create_host_path: false
 
 services:
-  app: *test-backend
-  worker: *test-backend
-  migrate: *test-backend
+  app:
+    <<: *test-backend
+    build: !reset null
+  worker:
+    <<: *test-backend
+    build: !reset null
+  migrate:
+    <<: *test-backend
+    build: !reset null
   proxy:
+    build: !reset null
+    pull_policy: never
     volumes:
       - type: bind
         source: ${EPOZ_TEST_UPDATE_DIR:-./epoz-test-update}/frontend/dist
