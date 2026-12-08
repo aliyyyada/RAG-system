@@ -1,7 +1,12 @@
 # Use with the original docker-compose.yml as the first Compose file.
 x-test-backend: &test-backend
   volumes:
-    - ./epoz-test-update/backend:/srv/backend:ro
+    - type: bind
+      source: ${EPOZ_TEST_UPDATE_DIR:-./epoz-test-update}/backend
+      target: /srv/backend
+      read_only: true
+      bind:
+        create_host_path: false
 
 services:
   app: *test-backend
@@ -9,4 +14,9 @@ services:
   migrate: *test-backend
   proxy:
     volumes:
-      - ./epoz-test-update/frontend/dist:/usr/share/nginx/html:ro
+      - type: bind
+        source: ${EPOZ_TEST_UPDATE_DIR:-./epoz-test-update}/frontend/dist
+        target: /usr/share/nginx/html
+        read_only: true
+        bind:
+          create_host_path: false

@@ -21,5 +21,6 @@ cp docs/epoz-test-update.md "$package/README.md"
 git rev-parse HEAD > "$package/COMMIT"
 (
   cd "$stage"
-  zip -q -r "$output" epoz-test-update
+  zip -q -r epoz-test-update.zip epoz-test-update
 )
+mv "$stage/epoz-test-update.zip" "$output"

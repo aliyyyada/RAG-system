@@ -1,7 +1,8 @@
 # Тестовое обновление ЕПоЗ без интернета
 
 Распакуйте ZIP в папку предыдущей установки RAG. После распаковки должны появиться
-пути `epoz-test-update/backend` и `epoz-test-update/frontend/dist`. Выполняйте команды
+пути `epoz-test-update/backend` и `epoz-test-update/frontend/dist`. Если Windows создала
+двойную папку `epoz-test-update`, команды ниже выберут внутреннюю. Выполняйте команды
 из папки предыдущей установки, где лежат `.env` и `docker-compose.yml`.
 Пакет использует её Docker-образы, настройки, сертификаты и тома.
 
@@ -26,10 +27,16 @@ docker compose exec -T ollama ollama list
 ```powershell
 $base = @('-f', 'docker-compose.yml')
 # $base += @('-f', 'docker-compose.cpu.yml')
-$test = $base + @('-f', 'epoz-test-update/compose.epoz-test.yml')
+$update = './epoz-test-update'
+if (-not (Test-Path "$update/compose.epoz-test.yml")) { $update += '/epoz-test-update' }
+if (-not (Test-Path "$update/frontend/dist/index.html") -or -not (Test-Path "$update/backend/app/main.py")) {
+    throw 'The extracted EPOZ update is missing backend or frontend files.'
+}
+$env:EPOZ_TEST_UPDATE_DIR = $update
+$test = $base + @('-f', "$update/compose.epoz-test.yml")
 
 docker compose @test config --quiet
-docker compose @test run --rm --no-deps --no-build --pull never --entrypoint python app -c "from app.main import app; from epoz.checks import runner"
+docker compose @test run --rm --no-deps --pull never --entrypoint python app -c "from app.main import app; from epoz.checks import runner"
 ```
 
 Продолжайте после успешной проверки импорта. Если возник `ModuleNotFoundError`,
@@ -47,7 +54,7 @@ docker compose @base cp postgres:/tmp/rag-before-epoz-test.dump .\rag-before-epo
 После успешного копирования снимка проверьте миграции.
 
 ```powershell
-docker compose @test run --rm --no-deps --no-build --pull never migrate
+docker compose @test run --rm --no-deps --pull never migrate
 ```
 
 Если миграции завершились с кодом 0, запустите обновление.
