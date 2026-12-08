@@ -33,6 +33,8 @@ const clauseLabel = ref('10.3')
 const clauseDraft = ref(false)
 const clauseResult = ref<EpozClauseResult | null>(null)
 const okpd = ref<Okpd2Edition | null>(null)
+const okved = ref<{ records: number; file: string | null } | null>(null)
+const okvedError = ref(false)
 const okpdQuery = ref('')
 const okpdResult = ref<Okpd2Lookup | null>(null)
 
@@ -57,9 +59,30 @@ async function loadOkpd() {
     /* карточка справочника необязательна для остальной страницы */
   }
 }
+async function loadOkved() {
+  try {
+    okved.value = await epozApi.okved2()
+  } catch {
+    okvedError.value = true
+  }
+}
+function onOkved(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  void act(async () => {
+    const form = new FormData()
+    form.append('file', file)
+    okved.value = await epozApi.okved2Import(form)
+    okvedError.value = false
+    return 'Справочник ОКВЭД2 загружен.'
+  })
+}
 onMounted(() => {
   void load()
   void loadOkpd()
+  void loadOkved()
 })
 
 async function act(fn: () => Promise<string | void>) {
@@ -357,6 +380,16 @@ const toggleGroup = (id: number) => {
             <div v-for="(c, n) in okpdResult.chain ?? []" :key="c.code" class="small" :style="{ paddingLeft: n * 14 + 'px' }"><b>{{ c.code }}</b> {{ c.name }}</div>
             <div v-for="h in okpdResult.hits ?? []" :key="h.code" class="small"><b>{{ h.code }}</b> {{ h.name }}</div>
           </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top: 16px">
+        <div class="card-h"><h3 class="grow">Справочник ОКВЭД2</h3></div>
+        <div class="card-b">
+          <p v-if="okvedError" class="small">Не удалось загрузить состояние справочника.</p>
+          <p v-else-if="okved?.records" class="small">{{ okved.file }} · кодов {{ okved.records }}</p>
+          <p v-else-if="okved" class="small">Справочник не загружен.</p>
+          <p class="small muted">Первый лист XLSX. Столбец A — код, столбец B — наименование. Храните коды как текст.</p>
+          <label class="btn btn-secondary" style="cursor: pointer">Загрузить ОКВЭД2<input type="file" accept=".xlsx" :disabled="busy" style="display: none" @change="onOkved" /></label>
         </div>
       </div>
     </template>

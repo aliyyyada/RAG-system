@@ -9,7 +9,8 @@ from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
-from epoz import loader, okpd2
+from app.core.flags import get_flag
+from epoz import loader, okpd2, okved2
 from epoz.checks.customer_llm import compare_delivery, review_goz_clause
 from epoz.checks.extract import DAYS_RE, payment_clauses, payment_days
 from epoz.checks.pkg import FileData
@@ -1059,7 +1060,8 @@ def _ens_card(ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str)
             "Нет однозначной базовой единицы в карточке или в строке договора.",
         )
     for number, classifier in (("2.4.4", "ОКПД"), ("2.4.5", "ОКВЭД")):
-        pattern = rf"\b{classifier}\s*2?\s*[:№]?\s*(\d{{2}}(?:\.\d{{2,3}})+)(?![.\d])"
+        syntax = okved2.CODE.pattern if classifier == "ОКВЭД" else r"\d{2}(?:\.\d{2,3})+"
+        pattern = rf"\b{classifier}\s*2?\s*[:№]?\s*({syntax})(?![.\d])"
         card_codes = set(re.findall(pattern, card.text, re.I))
         actual = set()
         scanned_values = False
@@ -1069,7 +1071,7 @@ def _ens_card(ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str)
             ):
                 if sq(position_name) != sq(name) or (file.id == contract.id and candidate != row):
                     continue
-                actual.update(re.findall(r"(?<![.\d])\d{2}(?:\.\d{2,3})+(?![.\d])", value))
+                actual.update(re.findall(rf"(?<![.\d]){syntax}(?![.\d])", value))
                 scanned_values |= file.scanned
                 _row_evidence(res, file, candidate)
             if file.id != contract.id:
@@ -1094,6 +1096,8 @@ def _ens_card(ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str)
             )
             continue
         expected, observed = next(iter(card_codes)), next(iter(actual))
+        if classifier == "ОКВЭД":
+            res.values.setdefault("okved2_codes", []).extend([expected, observed])
         status = (
             OK
             if observed == expected
@@ -1615,6 +1619,18 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                 )
     elif code in {"2.2", "2.3", "2.4"}:
         _ens(ctx, res, code, note, conditions, contract)
+        if codes_to_check := res.values.get("okved2_codes"):
+            catalog = (await get_flag(ctx.session, okved2.FLAG, {})).get("codes", {})
+            if catalog:
+                for value in sorted(set(codes_to_check)):
+                    name = catalog.get(value)
+                    res.add(
+                        "Код в справочнике ОКВЭД2",
+                        OK if name else INSUFFICIENT,
+                        f"{value} — {name}"
+                        if name
+                        else f"Код {value} отсутствует в загруженном справочнике.",
+                    )
     elif code.startswith("3."):
         label = f"9.3.4({code[-1]})"
         res.epoz = await ctx.cite([("main", label)])

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import (
@@ -28,7 +30,7 @@ from app.auth.service import write_audit
 from app.core.flags import get_flag, set_flag
 from app.ingest.storage import FileStore
 from app.models import Group
-from epoz import loader, okpd2
+from epoz import loader, okpd2, okved2
 from epoz.models import EpozEdition
 
 router = APIRouter(prefix="/api/admin/epoz", tags=["epoz"])
@@ -350,3 +352,43 @@ async def okpd2_lookup(
             "hits": [{"code": o.code, "name": o.name, "score": round(r, 3)} for o, r in hits],
         }
     raise _err(422, "empty_query", "Укажите код или слова названия")
+
+
+@router.get("/okved2")
+async def okved2_status(_: EpozAdmin, session: SessionDep) -> dict[str, Any]:
+    active = await get_flag(session, okved2.FLAG, {})
+    return {"records": len(active.get("codes", {})), "file": active.get("file")}
+
+
+@router.post("/okved2/import")
+async def okved2_import(
+    principal: EpozAdmin,
+    session: SessionDep,
+    settings: SettingsDep,
+    request: Request,
+    file: Annotated[UploadFile, File()],
+) -> dict[str, Any]:
+    name = Path(file.filename or "").name
+    if not name.lower().endswith(".xlsx"):
+        raise _err(422, "bad_file", "Загрузите справочник ОКВЭД2 в формате XLSX.")
+    tmp, _ = await _save_upload(file, settings)
+    try:
+        try:
+            codes = await asyncio.to_thread(okved2.read_xlsx, tmp)
+        except ValueError as exc:
+            raise _err(422, "bad_okved2", str(exc)) from None
+        except Exception as exc:
+            raise _err(422, "bad_okved2", "Не удалось прочитать файл XLSX.") from exc
+        await set_flag(session, okved2.FLAG, {"file": name, "codes": codes}, _who(principal))
+        await write_audit(
+            session,
+            "okved2.import",
+            actor=principal.user,
+            target_type="okved2",
+            details={"records": len(codes), "file": name},
+            ip=client_ip(request),
+        )
+        await session.commit()
+        return {"records": len(codes), "file": name}
+    finally:
+        tmp.unlink(missing_ok=True)

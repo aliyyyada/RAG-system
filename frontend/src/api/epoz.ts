@@ -66,6 +66,8 @@ export const epozApi = {
     api<EpozStatus>('/admin/epoz/settings', { method: 'PUT', body: { customer_group } }),
   clauses: (part: string, label: string, draft: boolean) =>
     api<EpozClauseResult>('/admin/epoz/clauses', { query: { part, label, draft } }),
+  okved2: () => api<{ records: number; file: string | null }>('/admin/epoz/okved2'),
+  okved2Import: (form: FormData) => api<{ records: number; file: string }>('/admin/epoz/okved2/import', { form }),
   okpd2: () => api<{ active: Okpd2Edition | null }>('/admin/okpd2'),
   okpd2Import: (form: FormData) => api<Okpd2Report>('/admin/okpd2/import', { form }),
   okpd2Lookup: (query: { code?: string; q?: string }) => api<Okpd2Lookup>('/admin/okpd2/lookup', { query }),
