@@ -134,8 +134,7 @@ class GozClauseAnswer(BaseModel):
     clause: Annotated[str, Field(min_length=1, max_length=64)]
     verdict: Literal["match", "difference", "insufficient"]
     explanation: Annotated[str, Field(min_length=1, max_length=250)]
-    rule_quote: Annotated[str, Field(max_length=280)]
-    contract_quote: Annotated[str, Field(max_length=280)]
+    fragment: Annotated[int, Field(strict=True, ge=0, le=3)]
 
 
 GOZ_SYSTEM = """Ты сверяешь один пункт раздела 19.2 ЕПоЗ с договорным документом для закупки по ГОЗ.
@@ -144,8 +143,8 @@ GOZ_SYSTEM = """Ты сверяешь один пункт раздела 19.2 Е
 при подтверждении всех этих условий в переданном тексте. difference допустим при явном
 противоречии договора применимому требованию. Если данных о применимости или выполнении условия
 недостаточно, включая условия о процедуре закупки, которые нельзя установить из договора, верни
-insufficient. Для match и difference процитируй правило ЕПоЗ и договор дословно. Обе цитаты
-обязаны прямо обосновывать вывод. Для insufficient оставь обе цитаты пустыми. Объяснение на русском."""
+insufficient. Для match и difference укажи номер фрагмента договора, который прямо обосновывает
+вывод по указанному пункту. Для insufficient поставь fragment = 0. Объяснение на русском."""
 
 
 async def review_goz_clause(
@@ -184,7 +183,7 @@ async def review_goz_clause(
                 "пункт": label,
                 "требование": rule,
                 "контекст вышестоящих пунктов": parent_text,
-                "договор": [text for _, text in excerpts],
+                "договор": {i: text for i, (_, text) in enumerate(excerpts, 1)},
             },
             ensure_ascii=False,
         ),
@@ -205,13 +204,15 @@ async def review_goz_clause(
     except ValidationError:
         res.add(title, INSUFFICIENT, "Ответ модели не прошёл проверку формата.")
         return
-    rule_quote = norm_ws(answer.rule_quote)
-    contract_quote = _evidence(contract, excerpts, answer.contract_quote)
-    if answer.clause != label or (
-        answer.verdict != "insufficient"
-        and (len(rule_quote) < 12 or rule_quote not in rule or contract_quote is None)
-    ):
-        res.add(title, INSUFFICIENT, "Не подтверждены номер пункта или цитаты из ЕПоЗ и договора.")
+    if answer.clause != label:
+        res.add(title, INSUFFICIENT, "Модель указала другой пункт ЕПоЗ.")
+        return
+    contract_quote = None
+    if 1 <= answer.fragment <= len(excerpts):
+        selected = excerpts[answer.fragment - 1]
+        contract_quote = _evidence(contract, [selected], selected[1])
+    if answer.verdict != "insufficient" and contract_quote is None:
+        res.add(title, INSUFFICIENT, "Модель не выбрала подтверждённый фрагмент договора.")
         return
     res.model = model
     if answer.verdict == "insufficient":
@@ -221,6 +222,6 @@ async def review_goz_clause(
     res.add(
         title,
         OK if answer.verdict == "match" else WARN,
-        f"{answer.explanation} ЕПоЗ: «{rule_quote}».",
+        answer.explanation,
         contract_quote,
     )

@@ -767,8 +767,7 @@ async def test_goz_checks_19_2_against_pinned_edition(
                             "clause": "19.2.1",
                             "verdict": "match",
                             "explanation": "Порядок передачи указан.",
-                            "rule_quote": rule,
-                            "contract_quote": quote,
+                            "fragment": 1,
                         }
                     )
                 }
@@ -780,4 +779,4 @@ async def test_goz_checks_19_2_against_pinned_edition(
     result = _by_code(run)["4.7"]
     assert result["status"] == "ok"
     assert result["epoz"][0]["label"] == "19.2.1"
-    assert any(q["text"] == quote and q["file"] == "Договор.docx" for q in result["quotes"])
+    assert any(quote in q["text"] and q["file"] == "Договор.docx" for q in result["quotes"])

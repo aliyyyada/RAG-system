@@ -66,14 +66,11 @@ async def test_delivery_validates_rule_status_and_quotes(
 
 
 @pytest.mark.parametrize(
-    ("rule_quote", "status"),
-    [
-        ("Документ качества передают вместе с продукцией.", "warn"),
-        ("Придуманное требование.", "insufficient"),
-    ],
+    ("fragment", "status"),
+    [(1, "warn"), (2, "insufficient")],
 )
-async def test_goz_difference_requires_real_regulatory_quote(
-    monkeypatch: pytest.MonkeyPatch, rule_quote: str, status: str
+async def test_goz_difference_requires_present_fragment(
+    monkeypatch: pytest.MonkeyPatch, fragment: int, status: str
 ) -> None:
     rule = "Документ качества передают вместе с продукцией."
     text = "Документ качества передают через десять дней после поставки продукции."
@@ -88,8 +85,7 @@ async def test_goz_difference_requires_real_regulatory_quote(
                     "clause": "19.2.1",
                     "verdict": "difference",
                     "explanation": "Документ передаётся после поставки.",
-                    "rule_quote": rule_quote,
-                    "contract_quote": text,
+                    "fragment": fragment,
                 },
                 43,
                 {},
