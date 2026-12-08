@@ -63,3 +63,42 @@ async def test_delivery_validates_rule_status_and_quotes(
         assert not res.items
         assert not res.quotes
         assert res.values["model_review"]["state"] == "invalid"
+
+
+@pytest.mark.parametrize(
+    ("rule_quote", "status"),
+    [
+        ("Документ качества передают вместе с продукцией.", "warn"),
+        ("Придуманное требование.", "insufficient"),
+    ],
+)
+async def test_goz_difference_requires_real_regulatory_quote(
+    monkeypatch: pytest.MonkeyPatch, rule_quote: str, status: str
+) -> None:
+    rule = "Документ качества передают вместе с продукцией."
+    text = "Документ качества передают через десять дней после поставки продукции."
+    contract = document(2, text, "contract")
+    contract.chunks = [ChunkRef(2, 0, text, 1)]
+    monkeypatch.setattr(
+        customer_llm,
+        "ask_json",
+        AsyncMock(
+            return_value=(
+                {
+                    "clause": "19.2.1",
+                    "verdict": "difference",
+                    "explanation": "Документ передаётся после поставки.",
+                    "rule_quote": rule_quote,
+                    "contract_quote": text,
+                },
+                43,
+                {},
+            )
+        ),
+    )
+    res = Res()
+
+    await customer_llm.review_goz_clause(Settings(), res, contract, "19.2.1", rule, "")
+
+    assert res.finish("").status == status
+    assert bool(res.quotes) is (status == "warn")

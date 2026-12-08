@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+from collections import defaultdict
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
-from epoz.checks.customer_llm import compare_delivery
+from epoz import loader
+from epoz.checks.customer_llm import compare_delivery, review_goz_clause
 from epoz.checks.extract import DAYS_RE, payment_clauses, payment_days
 from epoz.checks.pkg import FileData
 from epoz.checks.rules import CLARIFY, FAIL, INSUFFICIENT, NOT_REQUIRED, OK, Ctx, Res
@@ -539,23 +542,13 @@ def _check_contract_form(
     if not contract or not kind:
         res.add("Выбор формы", CLARIFY, "Нужно установить вид договорного документа.")
         return
-    if kind[0] == "Проект договора":
-        _reference(
-            res,
-            "Приказ №705к от 19.07.2024",
-            "1",
-            "Формы договора по ГОЗ и для коммерческой закупки введены на срок до 31.12.2024.",
-        )
-        res.add(
-            "Форма договора",
-            INSUFFICIENT,
-            "Для сверки проекта договора нужна редакция формы, действующая на дату закупки, либо подтверждение применимости формы поставщика.",
-        )
-        return
     if not category:
         res.add("Выбор формы", CLARIFY, "Нужна документально подтверждённая категория ГОЗ/неГОЗ.")
         return
     goz = category == "ГОЗ"
+    if kind[0] == "Проект договора":
+        _check_705_form(res, code, contract, goz)
+        return
     source = "Приказ №155к от 18.02.2025" if goz else "Приказ №582к от 18.06.2024"
     appendix = "Приложение" if goz else "Приложение №1"
     _reference(
@@ -618,6 +611,135 @@ def _check_contract_form(
         INSUFFICIENT,
         "Проверены признаки типового письма. Состав обязательных условий и допустимые изменения требуют подтверждения.",
     )
+
+
+def _check_705_form(res: Res, code: str, contract: FileData, goz: bool) -> None:
+    appendix = "Приложение №1" if goz else "Приложение №2"
+    form = r"4\s*\.\s*2" if goz else r"2"
+    _reference(
+        res,
+        "Приказ №705к от 19.07.2024",
+        appendix,
+        "Полученная форма используется как эталон сверки. В приказе указан срок до 31.12.2024.",
+    )
+    if code == "4.3":
+        match = _match(rf"\bформа\s*[-–—]\s*пр\.?\s*{form}\s*[аa]\b", contract.text)
+        if match:
+            res.add(
+                "Форма заказчика",
+                OK,
+                f"Найден код формы из {appendix.lower()}.",
+                _evidence(res, contract, match[0]),
+            )
+        else:
+            res.add(
+                "Форма заказчика или поставщика",
+                INSUFFICIENT,
+                f"В договоре не подтверждён код формы из {appendix.lower()}.",
+            )
+        return
+    sections = (
+        "Предмет договора",
+        "Сроки и порядок поставки",
+        "Качество и комплектность поставки",
+        "Тара и консервация",
+        "Техническая и товаросопроводительная документация",
+        "Цена и порядок расчёта",
+        "Форс-мажор",
+        "Ответственность сторон и решение споров",
+        "Другие условия",
+        "Антикоррупционная оговорка",
+        "Срок действия договора",
+        "Юридические адреса и реквизиты сторон",
+    )
+    headings = {
+        (int(m[1]), sq(m[2])): m[2]
+        for m in re.finditer(
+            r"(?m)^[ \t]*(?:#{1,6}[ \t]*)?(\d{1,2})\.[ \t]*([^\n]+)", contract.text
+        )
+    }
+    for number, title in enumerate(sections, 1):
+        heading = headings.get((number, sq(title)))
+        if heading:
+            res.add(f"{number}. {title}", OK, quote=_evidence(res, contract, heading))
+        else:
+            res.add(f"{number}. {title}", INSUFFICIENT, "Заголовок раздела формы не подтверждён.")
+    res.add(
+        "Содержание условий",
+        INSUFFICIENT,
+        "Проверена структура по полученной форме. Содержание условий и допустимые изменения требуют сверки.",
+    )
+
+
+async def _check_goz_section(
+    ctx: Ctx, res: Res, note: FileData | None, contract: FileData | None
+) -> None:
+    classification = Res()
+    category = _goz(classification, note)
+    res.quotes.extend(classification.quotes)
+    if category is None and contract:
+        provision = _match(
+            r"\bпоставка\b.{0,100}\b(?:во исполнение|в обеспечение)\s+государственного оборонного заказа\b",
+            norm_ws(contract.text),
+        )
+        if provision:
+            category = "ГОЗ"
+            _evidence(res, contract, provision[0])
+    if category == "неГОЗ":
+        res.add("Раздел 19.2 ЕПоЗ", NOT_REQUIRED, "Закупка вне ГОЗ.")
+        return
+    if category is None:
+        res.add("Раздел 19.2 ЕПоЗ", CLARIFY, "Нужно подтвердить категорию ГОЗ/неГОЗ.")
+        return
+
+    clauses = await loader.get_clauses(
+        ctx.session, "main", "19.2", edition_id=ctx.run.epoz_edition_id
+    )
+    body = defaultdict(list)
+    for clause in clauses:
+        if not clause.is_heading and clause.text.strip():
+            body[clause.label].append(norm_ws(clause.text))
+    if not body:
+        res.add(
+            "Раздел 19.2 ЕПоЗ",
+            INSUFFICIENT,
+            "В редакции ЕПоЗ этой проверки не найден текст раздела 19.2.",
+        )
+        return
+    for label, paragraphs in body.items():
+        _reference(res, loader.PARTS["main"], label, " ".join(paragraphs)[:600])
+    if not contract or not contract.ok:
+        res.add(
+            "Раздел 19.2 ЕПоЗ",
+            INSUFFICIENT,
+            "Для закупки по ГОЗ требуется читаемый договорной документ.",
+        )
+        return
+    if not ctx.settings.epoz_use_llm:
+        res.add(
+            "Раздел 19.2 ЕПоЗ",
+            INSUFFICIENT,
+            "Сверка формулировок с разделом 19.2 требует включённой проверки через Ollama.",
+        )
+        return
+    completed = set()
+    try:
+        # Не задерживаем остальные критерии, если очередь модели перегружена.
+        async with asyncio.timeout(360):
+            for label, paragraphs in body.items():
+                parent_text = " ".join(
+                    " ".join(parent_paragraphs)
+                    for parent, parent_paragraphs in body.items()
+                    if label.startswith((parent + ".", parent + "("))
+                )
+                await review_goz_clause(
+                    ctx.settings, res, contract, label, " ".join(paragraphs), parent_text
+                )
+                completed.add(label)
+    except TimeoutError:
+        for label in body:
+            if label not in completed:
+                res.add(f"ЕПоЗ {label}", INSUFFICIENT, "Время автоматической сверки истекло.")
 
 
 def _arithmetic(res: Res, competition: FileData | None) -> None:
@@ -692,7 +814,6 @@ UNAVAILABLE = {
         CLARIFY,
         "Нужно правило направления записки на ЮрУ для установленного вида и формы договора.",
     ),
-    "4.7": (CLARIFY, "Уточните условия применения раздела 19.2 к этой закупке."),
     "5.2": (
         CLARIFY,
         "Нужно установить, предусмотрены ли расходы к отдельной оплате или включены в цену по согласованным условиям.",
@@ -1332,6 +1453,8 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         _check_contract_form(res, code, note, contract)
     elif code == "4.6":
         _goz(res, note)
+    elif code == "4.7":
+        await _check_goz_section(ctx, res, note, contract)
     elif code in {"5.1", "5.3", "5.4", "5.5", "7.1"}:
         if code in {"5.1", "5.5", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Оплата",))
@@ -1415,8 +1538,6 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
             _compare_ledger(ctx, res, competition)
     else:
         res.add("Данные для проверки", *UNAVAILABLE[code])
-        if code == "4.7":
-            res.epoz = await ctx.cite([("main", "19.2")])
 
     return res.finish(
         "Проверенные поля соответствуют требованию.", "Зафиксировано расхождение с требованием."

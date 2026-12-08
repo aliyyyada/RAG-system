@@ -227,3 +227,27 @@ async def test_payment_appendix_requires_comparable_days(unit: str, status: str)
     lookup.assert_awaited_once_with("25.73.30.000")
     assert res.finish("").status == status
     assert res.epoz[0]["label"] == "25"
+
+
+def test_705_uses_received_commercial_form() -> None:
+    note = document(1, "3. Закупка осуществляется в целях: не ГОЗ", "note")
+    contract = document(2, "форма-пр. 2а\nДоговор № 26-11\n1. Предмет договора", "contract")
+    res = Res()
+
+    _check_contract_form(res, "4.3", note, contract)
+
+    assert res.epoz[0]["label"] == "Приложение №2"
+    assert res.finish("").status == "ok"
+
+
+@pytest.mark.parametrize(("category", "status"), [("не ГОЗ", "not_required"), ("", "clarify")])
+async def test_goz_section_requires_confirmed_goz(category: str, status: str) -> None:
+    from epoz.checks.customer_rules import _check_goz_section
+
+    note = document(1, f"3. Закупка осуществляется в целях: {category}", "note")
+    res = Res()
+
+    await _check_goz_section(SimpleNamespace(), res, note, None)
+
+    assert res.finish("").status == status
+    assert not res.epoz

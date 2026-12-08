@@ -708,3 +708,76 @@ async def test_customer_delivery_pilot_uses_ollama_and_saves_verified_quotes(
     assert {(q["file"], q["text"]) for q in result["quotes"]} == set(
         zip(files, (conditions, contract), strict=True)
     )
+
+
+@pytest.mark.db
+async def test_goz_checks_19_2_against_pinned_edition(
+    client: httpx.AsyncClient,
+    check_env: dict[str, Any],
+    engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from docx import Document
+
+    from app.llm import ollama
+
+    monkeypatch.setattr(api, "PROFILE", PROFILE)
+    monkeypatch.setattr(get_settings(), "epoz_use_llm", True)
+    rule = "Договор должен содержать порядок передачи документа качества продукции."
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("""
+                INSERT INTO epoz_clauses (document_id, ord, label, level, is_heading, text)
+                SELECT p.document_id, 99999, '19.2.1', 4, false, :rule
+                FROM epoz_parts p JOIN epoz_editions e ON p.edition_id = e.id
+                WHERE p.part_key = 'main' AND e.status = 'active'
+            """),
+            {"rule": rule},
+        )
+    quote = "Поставщик передаёт документ качества продукции вместе с товаром."
+    files = {}
+    for filename, lines in (
+        (
+            "Пояснительная записка.docx",
+            ["Пояснительная записка", "3. Закупка осуществляется в целях: ГОЗ"],
+        ),
+        ("Договор.docx", ["Договор поставки №1", quote]),
+    ):
+        path = tmp_path / filename
+        doc = Document()
+        for line in lines:
+            doc.add_paragraph(line)
+        doc.save(path)
+        files[filename] = path
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["model"] == "qwen3:4b"
+        assert body["options"]["num_ctx"] == 4096
+        assert rule in body["messages"][-1]["content"]
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "clause": "19.2.1",
+                            "verdict": "match",
+                            "explanation": "Порядок передачи указан.",
+                            "rule_quote": rule,
+                            "contract_quote": quote,
+                        }
+                    )
+                }
+            },
+        )
+
+    monkeypatch.setattr(ollama, "_transport_override", httpx.MockTransport(respond))
+    run = await _run(client, check_env["member"], files, winner=None)
+    result = _by_code(run)["4.7"]
+    assert result["status"] == "ok"
+    assert result["epoz"][0]["label"] == "19.2.1"
+    assert any(q["text"] == quote and q["file"] == "Договор.docx" for q in result["quotes"])
