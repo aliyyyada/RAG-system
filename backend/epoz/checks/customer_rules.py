@@ -745,11 +745,94 @@ def _check_705_form(res: Res, code: str, contract: FileData, goz: bool) -> None:
             res.add(f"{number}. {title}", OK, quote=_evidence(res, contract, heading))
         else:
             res.add(f"{number}. {title}", INSUFFICIENT, "Заголовок раздела формы не подтверждён.")
-    res.add(
-        "Содержание условий",
-        INSUFFICIENT,
-        "Проверена структура по полученной форме. Содержание условий и допустимые изменения требуют сверки.",
+    text = norm_ws(contract.text)
+    checks = [
+        ("1.1. Предмет и спецификация", r"продукци\w*.{0,55}указанн\w* в спецификац"),
+        ("2.1. Сроки отгрузки", r"отгрузка продукции производится.{0,100}сроки.{0,60}в спецификац"),
+        (
+            "5.2. Товаросопроводительные документы",
+            r"товаросопроводительные документы.{0,160}документ качества",
+        ),
+        ("6.1. Фиксированная цена", r"цен[аы]\s+на продукцию является фиксированн\w+"),
+        (
+            "9.1. Письменные изменения",
+            r"изменения и дополнения.{0,120}в письменной форме.{0,90}подписан",
+        ),
+        ("10.1. Противодействие коррупции", r"требования.{0,140}о противодействии коррупции"),
+        ("11.1. Вступление договора в силу", r"договор вступает в силу с момента подписания"),
+    ]
+    if goz:
+        checks.append(
+            (
+                "1.3. Поставка в обеспечение ГОЗ",
+                r"поставка продукции.{0,100}в обеспечение государственного оборонного заказа",
+            )
+        )
+    price_conflict = _match(
+        r"6\.1\.\s+цена на продукцию\s+(?:не является фиксированной|может изменяться в одностороннем порядке)",
+        text,
     )
+    for label, pattern in checks:
+        match = _match(pattern, text)
+        if label.startswith("6.1") and price_conflict and not contract.scanned:
+            res.add(
+                label,
+                FAIL,
+                "В п. 6.1 договора указана изменяемая цена. Полученная форма предусматривает фиксированную цену.",
+                _evidence(res, contract, price_conflict[0]),
+            )
+        elif match:
+            res.add(
+                label, OK, "Условие подтверждено в договоре.", _evidence(res, contract, match[0])
+            )
+        else:
+            res.add(label, INSUFFICIENT, "Формулировка из эталона не подтверждена.")
+    if all(item["status"] == OK for item in res.items):
+        res.summary = "Структура и проверяемые условия по форме №705к подтверждены."
+
+
+def _check_legal_memo(
+    ctx: Ctx,
+    res: Res,
+    note: FileData | None,
+    contract: FileData | None,
+) -> None:
+    pattern = r"^\s*служебная записка[\s\S]{0,800}(?:юр[уУ]\b|юридическ\w+\s+управлен\w*)"
+    memo = _find(ctx, pattern)
+    if memo:
+        proof = _match(pattern, memo.text)
+        if proof:
+            res.add(
+                "Записка в ЮрУ",
+                OK,
+                f"Найдена в «{memo.name}».",
+                _evidence(res, memo, proof[0], width=min(len(norm_ws(proof[0])), 900)),
+            )
+            return
+    assessment = Res()
+    _check_contract_form(assessment, "4.4", note, contract)
+    assessment.finish("Проверяемые условия формы соблюдены.")
+    res.epoz.extend(assessment.epoz)
+    res.quotes.extend(assessment.quotes)
+    if assessment.status == OK:
+        res.add(
+            "Согласование формы", OK, "Проверяемые условия договора соответствуют полученной форме."
+        )
+    elif assessment.status == FAIL and all(file.ok and not file.scanned for file in ctx.files):
+        for item in assessment.items:
+            if item["status"] == FAIL:
+                res.add(item["label"], FAIL, item.get("note", ""), item.get("quote"))
+        res.add(
+            "Записка в ЮрУ",
+            FAIL,
+            "В читаемом пакете записка не найдена при подтверждённом отклонении формы.",
+        )
+    else:
+        res.add(
+            "Записка в ЮрУ",
+            INSUFFICIENT,
+            "Записка не подтверждена. Нужно установить соответствие формы или проверить файлы со сканами.",
+        )
 
 
 async def _check_goz_section(
@@ -1681,20 +1764,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
     elif code in {"4.2", "4.3", "4.4"}:
         _check_contract_form(res, code, note, contract)
     elif code == "4.5":
-        memo = _find(
-            ctx, r"(?m)^\s*служебная записка[\s\S]{0,800}(?:юр[уУ]\b|юридическ\w+\s+управлен)"
-        )
-        if memo:
-            proof = _match(r"служебная записка", memo.text)
-            res.add(
-                "Записка в ЮрУ", OK, f"Найдена в «{memo.name}».", _evidence(res, memo, proof[0])
-            )
-        else:
-            res.add(
-                "Записка в ЮрУ",
-                INSUFFICIENT,
-                "Записка не найдена. Сначала нужно установить, соответствует ли форма поставщика.",
-            )
+        _check_legal_memo(ctx, res, note, contract)
     elif code == "4.6":
         _goz(res, note)
     elif code == "4.7":

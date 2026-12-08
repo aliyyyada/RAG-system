@@ -268,3 +268,34 @@ def test_grouped_invoices_keep_supplier_identity_per_page() -> None:
         "7816111276",
         "5834061225",
     ]
+
+
+@pytest.mark.parametrize(
+    ("memo_present", "scanned", "expected"),
+    [(False, False, "fail"), (True, False, "ok"), (False, True, "insufficient")],
+)
+def test_legal_memo_uses_confirmed_difference_in_form(
+    memo_present: bool,
+    scanned: bool,
+    expected: str,
+) -> None:
+    from epoz.checks.customer_rules import _check_legal_memo
+
+    note = document(1, "3. Закупка осуществляется в целях: не ГОЗ", "note")
+    contract = document(
+        2, "Договор поставки\n6.1. Цена на продукцию не является фиксированной.", "contract"
+    )
+    files = [note, contract]
+    if memo_present:
+        files.append(document(3, "Служебная записка\nВ юридическое управление"))
+    if scanned:
+        scan = document(4, "Извлечённый текст приложения", "other")
+        scan.ocr_pages = 1
+        files.append(scan)
+    res = Res()
+
+    _check_legal_memo(SimpleNamespace(files=files), res, note, contract)
+
+    assert res.finish("").status == expected
+    if expected == "fail":
+        assert "изменяемая цена" in res.items[0]["note"]
