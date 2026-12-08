@@ -299,3 +299,44 @@ def test_legal_memo_uses_confirmed_difference_in_form(
     assert res.finish("").status == expected
     if expected == "fail":
         assert "изменяемая цена" in res.items[0]["note"]
+
+
+def test_winner_terms_normalize_shipping_but_keep_missing_address() -> None:
+    from epoz.checks.customer_rules import _compare_winner_terms
+
+    offer = document(
+        1,
+        "Срок поставки: 10 рабочих дней с момента перечисления 100% предоплаты\n"
+        "Доставка за счёт Поставщика",
+        "kp",
+    )
+    contract = document(
+        2,
+        "5. Срок поставки продукции: 10 (десять) рабочих дней с момента перечисления 100% предварительной оплаты.\n"
+        "6. Порядок отгрузки: доставка за счет поставщика по адресу г. Челябинск, ул. Ленина, д. 3.",
+        "contract",
+    )
+    res = Res()
+
+    _compare_winner_terms(res, offer, offer.text, contract, "5.3")
+
+    assert {item["label"]: item["status"] for item in res.items} == {
+        "Срок и событие для поставки": "ok",
+        "Сторона, несущая расходы на доставку": "ok",
+        "Адрес поставки": "insufficient",
+    }
+    assert {quote["file_id"] for quote in res.quotes} == {1, 2}
+
+
+def test_winner_terms_distinguish_dispatch_trigger() -> None:
+    from epoz.checks.customer_rules import _compare_winner_terms
+
+    offer = document(1, "Срок поставки: 10 рабочих дней с момента получения предоплаты", "kp")
+    contract = document(2, "Срок поставки: 10 рабочих дней со дня подписания договора", "contract")
+    res = Res()
+
+    _compare_winner_terms(res, offer, offer.text, contract, "5.3")
+
+    assert res.items[0]["status"] == "fail"
+    assert "получения предоплаты" in res.items[0]["note"]
+    assert "подписания договора" in res.items[0]["note"]
