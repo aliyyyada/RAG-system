@@ -1,0 +1,12 @@
+# Use with the original docker-compose.yml as the first Compose file.
+x-test-backend: &test-backend
+  volumes:
+    - ./epoz-test-update/backend:/srv/backend:ro
+
+services:
+  app: *test-backend
+  worker: *test-backend
+  migrate: *test-backend
+  proxy:
+    volumes:
+      - ./epoz-test-update/frontend/dist:/usr/share/nginx/html:ro
