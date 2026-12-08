@@ -9,7 +9,7 @@ from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
-from epoz import loader
+from epoz import loader, okpd2
 from epoz.checks.customer_llm import compare_delivery, review_goz_clause
 from epoz.checks.extract import DAYS_RE, payment_clauses, payment_days
 from epoz.checks.pkg import FileData
@@ -231,11 +231,87 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
         )
     _registry(ctx, res, note)
     _competition_result(ctx, res, note, competition)
-    res.add(
-        "Даты и номера приложений",
-        INSUFFICIENT,
-        "Проверить все позиции перечня можно после выделения каждого вложенного запроса, счёта и ответа.",
+    declared = _match(
+        r"^приложения\s*:\s*([\s\S]+?)(?=^\s*основные условия закупки\s*$|\Z)", note.text
     )
+    if not declared:
+        res.add("Приложения", INSUFFICIENT, "В записке не извлечён перечень приложений.")
+        return
+    listing = declared[1]
+    matches = [
+        ("Основные условия закупки", r"^основные условия закупки\s*$", "Основные условия закупки"),
+        ("Проект договора", CONTRACT, "Проект договора"),
+    ]
+    for label, pattern, mention in matches:
+        if mention.casefold() not in listing.casefold():
+            continue
+        file = _find(ctx, pattern)
+        proof = _match(pattern, file.text) if file else None
+        res.add(
+            label,
+            OK if proof else INSUFFICIENT,
+            f"Найдено в «{file.name}»." if proof else "Заявленный документ не подтверждён.",
+            _evidence(res, file, proof[0]) if file and proof else None,
+        )
+    offer_numbers = {
+        re.sub(r"\s+", "", m[1]).casefold(): (file, header)
+        for file, _, _, header in _offer_records(ctx)
+        if (m := _match(r"№\s*([\w/-]+)", header))
+    }
+    for match in re.finditer(
+        r"сч[её]т\s*(?:№\s*)?([\w/-]+)\s+от\s+(\d{2}\.\d{2}\.\d{4})", listing, re.I
+    ):
+        number, date = match.groups()
+        entry = offer_numbers.get(number.casefold())
+        if entry:
+            file, header = entry
+            months = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+            day, month, year = date.split(".")
+            spelled = f"{int(day)} {months[int(month) - 1]} {year}" if 1 <= int(month) <= 12 else ""
+            same_date = date in header or bool(spelled and spelled in header.casefold())
+            res.add(
+                f"Счёт №{number}",
+                OK if same_date else INSUFFICIENT,
+                f"Найден в «{file.name}». "
+                + ("Дата подтверждена." if same_date else f"Дата {date} не подтверждена."),
+                _evidence(res, file, header),
+            )
+        else:
+            res.add(
+                f"Счёт №{number}",
+                INSUFFICIENT,
+                f"Счёт от {date} не найден среди извлечённых предложений.",
+            )
+    references = re.finditer(
+        r"(запрос КП|СоЗ)\s*(?:№\s*)?([\w./()-]+)\s+от\s+(\d{2}\.\d{2}\.\d{4})",
+        listing,
+        re.I,
+    )
+    for reference in references:
+        label, number, date = reference.groups()
+        pattern = rf"\b{re.escape(number)}\s*(?:от\s*)?{re.escape(date)}"
+        proof_file = next(
+            (
+                file
+                for file in ctx.files
+                if file.ok and file.id != note.id and _match(pattern, file.text)
+            ),
+            None,
+        )
+        if proof_file:
+            match = _match(pattern, proof_file.text)
+            res.add(
+                f"{label} №{number}",
+                OK,
+                f"Найдено в «{proof_file.name}».",
+                _evidence(res, proof_file, match[0]),
+            )
+        else:
+            res.add(
+                f"{label} №{number}",
+                INSUFFICIENT,
+                f"Отдельный фрагмент с номером и датой {date} пока не подтверждён.",
+            )
 
 
 def _competition_result(
@@ -419,7 +495,11 @@ def _compare_conditions(
             continue
         _evidence(res, conditions, source[0])
         _evidence(res, contract, target)
-        if norm_ws(source[1]).casefold().rstrip(".") == target.casefold().rstrip("."):
+        left = sq(source[1]).rstrip(".")
+        right = sq(target).rstrip(".")
+        if label == "Срок исполнения":
+            left, right = (re.sub(r'["«»“”]', "", value) for value in (left, right))
+        if left == right:
             res.add(label, OK, f"Условие совпадает: {target}")
         else:
             res.add(
@@ -477,7 +557,7 @@ async def _check_payment_appendix(
         res.add(
             "Срок оплаты по Приложению №14",
             status,
-            f"Договор: {days} календарных дней с приёмки. Предел по коду {limit['code']}: {limit['days']} дней.",
+            f"В документе «{contract.name}»: {days} календарных дней с приёмки. Предел по коду {limit['code']}: {limit['days']} дней.",
             _evidence(res, contract, clause),
         )
 
@@ -1029,6 +1109,52 @@ def _ens_card(ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str)
         )
 
 
+OFFER_HEADER = re.compile(
+    r"(?im)(?:^[ \t]*(?:сч[её]т[ \t]+(?:на[ \t]+оплату|договор)|коммерческое[ \t]+предложение)"
+    r"[ \t]*(?:(?:№|N[°o]|\d|от\b)[^\n]*|$)|"
+    r"\bсч[её]т[ \t]*№[ \t]*[\w/-]+[ \t]+от[ \t]+[^\n]{1,25})"
+)
+
+
+def _offer_records(ctx: Ctx):
+    for file in ctx.files:
+        if not file.ok or file.role not in {"kp", "note", "other"}:
+            continue
+        pages: dict[int | None, list[str]] = {}
+        for chunk in file.chunks:
+            pages.setdefault(chunk.page, []).append(chunk.text)
+        sections = ["\n".join(chunks) for chunks in pages.values()] or [file.text]
+        for section in sections:
+            if file.role == "note" and _match(r"^приложения\s*:", section):
+                continue
+            headers = list(OFFER_HEADER.finditer(section))
+            for index, header in enumerate(headers):
+                start = header.start() if index else 0
+                end = headers[index + 1].start() if index + 1 < len(headers) else len(section)
+                text = section[start:end]
+                supplier_area = re.split(
+                    r"(?i)\b(?:поку[пл]атель|заказчик|плательщик)\b", text, maxsplit=1
+                )[0]
+                inns = {m[1] for m in INN_RE.finditer(supplier_area)}
+                if not inns and file.scanned:
+                    for m in re.finditer(r"\bWHH\s+(\d{10})\s+КП[ПИ]\s+\d{9}\b", supplier_area):
+                        digits = list(map(int, m[1]))
+                        if (
+                            sum(
+                                a * b
+                                for a, b in zip(
+                                    digits[:9], (2, 4, 10, 3, 5, 9, 4, 6, 8), strict=True
+                                )
+                            )
+                            % 11
+                            % 10
+                            == digits[9]
+                        ):
+                            inns.add(m[1])
+                if len(inns) == 1:
+                    yield file, next(iter(inns)), text, header[0]
+
+
 def _threshold(
     ctx: Ctx, res: Res, note: FileData | None, competition: FileData | None, code: str
 ) -> None:
@@ -1044,6 +1170,19 @@ def _threshold(
         res.add("Методика НМЦ", CLARIFY, message)
         return
     _evidence(res, note, basis.group(0))
+    amount_match = _match(r"НМЦ\s+договора\s*:\s*([\d ,.]+)\s*руб", note.text)
+    amount = parse_ru_number(amount_match[1]) if amount_match else None
+    if amount is None:
+        res.add("Методика НМЦ", INSUFFICIENT, "В записке не удалось подтвердить сумму закупки.")
+        return
+    if amount >= 500_000:
+        res.add(
+            "Методика НМЦ",
+            CLARIFY,
+            "Сумма закупки не ниже 500 000 руб. Уточните применимую методику.",
+        )
+        return
+    _evidence(res, note, amount_match[0])
     _reference(
         res,
         "Методические рекомендации к приказу №512к от 28.05.2024",
@@ -1068,11 +1207,23 @@ def _threshold(
         for name in sorted(names):
             _evidence(res, competition, name)
     res.values["suppliers_in_competition"] = sorted(names)
+    suppliers = {}
+    for file, inn, _, header in _offer_records(ctx):
+        suppliers.setdefault(inn, (file, header))
+    for file, header in suppliers.values():
+        _evidence(res, file, header)
+    count = len(suppliers)
     res.add(
         "Количество предложений",
-        INSUFFICIENT,
-        f"В шапке конкурентного листа распознано поставщиков: {len(names)}. Требуется не менее 3 отдельных КП для способа по п. 5.2(2). Нужна сверка с самими предложениями и подтверждение способа расчёта.",
+        OK if count >= 3 else INSUFFICIENT,
+        f"Найдено отдельных КП от разных поставщиков: {count}. Для метода по п. 5.2(2) нужно не менее трёх.",
     )
+    if code == "1.4":
+        res.add(
+            "Сопоставимость предложений",
+            INSUFFICIENT,
+            "Нужно подтвердить сопоставимость предмета, объёмов и условий в КП.",
+        )
 
 
 def _suppliers(competition: FileData | None) -> list[str]:
@@ -1307,7 +1458,10 @@ def _winner_comparison(
         )
         return
     supplier = SUPPLIER.search(norm_ws(note.text))
-    if not supplier or not _named_quotes(contract, supplier.group(1)):
+    if not supplier or not (
+        _named_quotes(contract, supplier.group(1))
+        or supplier.group(2) in {m[1] for m in INN_RE.finditer(contract.text)}
+    ):
         res.add(
             "КП победителя",
             INSUFFICIENT,
@@ -1319,7 +1473,12 @@ def _winner_comparison(
     winner_name = (ctx.run.params or {}).get("winner_name")
     if winner_name:
         declared_name = re.sub(r"^(?:ООО|АО|ПАО|ИП)\b\s*", "", winner_name, flags=re.I)
-        if _org_key(declared_name) != _org_key(company):
+        entered_inn = re.search(
+            r"(?:\s+ИНН\s*[:№]?\s*|\s+)(\d{10}|\d{12})\s*$", declared_name, re.I
+        )
+        if entered_inn:
+            declared_name = declared_name[: entered_inn.start()]
+        if _org_key(declared_name) != _org_key(company) or (entered_inn and entered_inn[1] != inn):
             res.add(
                 "Победитель",
                 CLARIFY,
@@ -1328,25 +1487,11 @@ def _winner_comparison(
             )
             return
     _evidence(res, contract, company)
-    offers = [f for f in ctx.role("kp") if f.ok]
-    marked = [offer for offer in offers if offer.is_winner]
-    matches: list[tuple[FileData, str]] = []
-    for offer in marked or offers:
-        pages = {chunk.page for chunk in offer.chunks if inn in chunk.text}
-        snippets = [
-            "\n".join(chunk.text for chunk in offer.chunks if chunk.page == page)
-            for page in pages
-            if page is not None
-        ] or [offer.text]
-        for text in snippets:
-            if (
-                _named_quotes(replace(offer, text=text), company)
-                and inn in {m.group(1) for m in INN_RE.finditer(text)}
-                and _match(
-                    r"(?m)^\s*(?:сч[её]т на оплату|коммерческое предложение)(?:\s*№|\s*$)", text
-                )
-            ):
-                matches.append((offer, text))
+    records = [
+        (file, text) for file, supplier_inn, text, _ in _offer_records(ctx) if supplier_inn == inn
+    ]
+    marked = [item for item in records if item[0].is_winner]
+    matches = marked or records
     if len(matches) != 1:
         res.add(
             "КП победителя",
@@ -1433,11 +1578,41 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                     _evidence(res, competition, known)
         else:
             res.add("ОКПД2", INSUFFICIENT, "Код из основных условий не извлечён.")
-        res.add(
-            "Соответствие номенклатуре",
-            INSUFFICIENT,
-            "Нужно однозначно сопоставить каждую позицию с карточкой справочника ОКПД2.",
-        )
+        for code_value in sorted(codes):
+            record = await okpd2.get_code(ctx.session, code_value)
+            if record:
+                res.add("Код в справочнике ОКПД2", OK, f"{code_value} — {record.name}")
+            else:
+                res.add(
+                    "Код в справочнике ОКПД2",
+                    INSUFFICIENT,
+                    f"Код {code_value} не найден в действующей редакции справочника.",
+                )
+        subject = _field(conditions, CONDITION_FIELDS["Предмет"])
+        if subject:
+            query = re.sub(r"\b(?:поставка|закупка|приобретение)\b", "", subject[1], flags=re.I)
+            query = re.sub(r"\(\d+\)", "", query).strip()
+            candidates = await okpd2.search(ctx.session, query, limit=3) if query else []
+            if len(codes) == 1 and len(candidates) == 1 and candidates[0][0].code in codes:
+                res.add(
+                    "Номенклатура по справочнику",
+                    OK,
+                    f"Найдено однозначное совпадение по названию: {candidates[0][0].name}.",
+                    _evidence(res, conditions, subject[1]) if conditions else None,
+                )
+            else:
+                detail = "; ".join(f"{row.code} — {row.name}" for row, _ in candidates)
+                res.add(
+                    "Номенклатура по справочнику",
+                    INSUFFICIENT,
+                    f"Нужно подтвердить код для «{query}». "
+                    + (
+                        f"Кандидаты: {detail}."
+                        if detail
+                        else "Однозначного совпадения по названию нет."
+                    ),
+                    _evidence(res, conditions, subject[1]) if conditions else None,
+                )
     elif code in {"2.2", "2.3", "2.4"}:
         _ens(ctx, res, code, note, conditions, contract)
     elif code.startswith("3."):
@@ -1451,24 +1626,80 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         )
     elif code in {"4.2", "4.3", "4.4"}:
         _check_contract_form(res, code, note, contract)
+    elif code == "4.5":
+        memo = _find(
+            ctx, r"(?m)^\s*служебная записка[\s\S]{0,800}(?:юр[уУ]\b|юридическ\w+\s+управлен)"
+        )
+        if memo:
+            proof = _match(r"служебная записка", memo.text)
+            res.add(
+                "Записка в ЮрУ", OK, f"Найдена в «{memo.name}».", _evidence(res, memo, proof[0])
+            )
+        else:
+            res.add(
+                "Записка в ЮрУ",
+                INSUFFICIENT,
+                "Записка не найдена. Сначала нужно установить, соответствует ли форма поставщика.",
+            )
     elif code == "4.6":
         _goz(res, note)
     elif code == "4.7":
         await _check_goz_section(ctx, res, note, contract)
+    elif code == "5.2":
+        price = _field(conditions, r"порядок формирования цены")
+        if conditions and price and _match(r"включа\w+.{0,150}(?:доставк|транспортиров)", price[1]):
+            res.add(
+                "ТЗР в основных условиях",
+                OK,
+                "Доставка включена в цену.",
+                _evidence(res, conditions, price[1]),
+            )
+        contract_included = contract and _match(
+            r"(?:цена|стоимость).{0,180}включа\w+.{0,100}(?:доставк|транспортиров)",
+            norm_ws(contract.text),
+        )
+        if contract and contract_included:
+            res.add(
+                "ТЗР в договоре",
+                OK,
+                "Доставка включена в цену договора.",
+                _evidence(res, contract, contract_included[0]),
+            )
+        res.add(
+            "ТЗР в КП победителя",
+            INSUFFICIENT,
+            "Нужно подтвердить включение доставки в цену по КП победителя.",
+        )
     elif code in {"5.1", "5.3", "5.4", "5.5", "7.1"}:
         if code in {"5.1", "5.5", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Оплата",))
-        if code == "5.1":
-            await _check_payment_appendix(ctx, res, conditions, contract)
         if code in {"5.3", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Срок поставки",))
-            checked = (
-                code == "5.3"
-                and conditions is not None
-                and contract is not None
-                and conditions.id != contract.id
-                and await compare_delivery(ctx.settings, res, conditions, contract)
-            )
+            checked = False
+            if code == "5.3" and contract and conditions:
+                delivery = _field(conditions, CONDITION_FIELDS["Место поставки"])
+                order = _match(r"порядок отгрузки\s*:\s*([^\n]+)", contract.text)
+                if delivery and order:
+
+                    def normalized_place(value: str) -> tuple[str, str] | None:
+                        payer = _match(r"за сч[её]т\s+(поставщика|покупателя)", value)
+                        address = _match(r"по адресу\s*[:,]?\s*([^\n]+)", value)
+                        if payer and address:
+                            return payer[1].casefold(), re.sub(r"[^\w]", "", address[1].casefold())
+                        return None
+
+                    left, right = normalized_place(delivery[1]), normalized_place(order[1])
+                    if left and left == right:
+                        _evidence(res, conditions, delivery[1])
+                        res.add(
+                            "Место и расходы на доставку",
+                            OK,
+                            "В основных условиях и договоре совпадают адрес и сторона, несущая расходы.",
+                            _evidence(res, contract, order[0]),
+                        )
+                checked = conditions.id != contract.id and await compare_delivery(
+                    ctx.settings, res, conditions, contract
+                )
             if not checked:
                 res.add(
                     "Место и порядок поставки",
@@ -1478,11 +1709,53 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         if code in {"5.4", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Срок исполнения",))
         if code in {"5.1", "5.3", "5.5"}:
-            res.add(
-                "Условия победителя",
-                INSUFFICIENT,
-                "Нужна поэлементная сверка соответствующих условий с отдельным КП победителя.",
-            )
+            supplier = SUPPLIER.search(norm_ws(note.text)) if note else None
+            offers = [
+                (file, text)
+                for file, inn, text, _ in _offer_records(ctx)
+                if supplier and inn == supplier[2]
+            ]
+            marked = [item for item in offers if item[0].is_winner]
+            offers = marked or offers
+            if len(offers) != 1:
+                res.add(
+                    "Условия победителя",
+                    INSUFFICIENT,
+                    "Не выделено единственное КП победителя по ИНН из записки.",
+                )
+            else:
+                file, text = offers[0]
+                pattern = (
+                    r"место поставки|доставка за сч[её]т[^\n]+|срок поставки[^\n]+"
+                    if code == "5.3"
+                    else r"(?:условия|форма) оплаты[^\n]+|предварительн\w+\s+оплат[^\n]+"
+                )
+                clause = _match(pattern, text)
+                if code in {"5.1", "5.5"} and contract and clause:
+                    advance = r"(\d{1,3})\s*%\s*(?:предоплат|предварительн\w+\s+оплат)"
+                    in_offer, in_contract = (
+                        _match(advance, clause[0]),
+                        _match(advance, contract.text),
+                    )
+                    if in_offer and in_contract and in_offer[1] == in_contract[1]:
+                        _evidence(res, contract, in_contract[0])
+                        res.add(
+                            "Размер аванса",
+                            OK,
+                            f"Договор и КП победителя предусматривают {in_offer[1]} % аванса.",
+                            _evidence(res, file, clause[0]),
+                        )
+                res.add(
+                    "Условия победителя",
+                    INSUFFICIENT,
+                    f"КП победителя найдено в «{file.name}». "
+                    + (
+                        f"Условие КП: {norm_ws(clause[0])[:160]}. Нужна сверка с договором."
+                        if clause
+                        else "В КП не удалось выделить проверяемое условие."
+                    ),
+                    _evidence(res, file, clause[0]) if clause else None,
+                )
         if code == "7.1":
             subject_matches = _compare_subject(res, conditions, contract)
             _compare_quantity(res, conditions, contract, subject_matches)
@@ -1495,25 +1768,34 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         _winner_comparison(ctx, res, contract, note)
     elif code in {"1.4", "6.4", "6.5"}:
         _threshold(ctx, res, note, competition, code)
-    elif code == "6.1":
-        res.epoz = await ctx.cite([("app5", "6.5")])
+    elif code in {"6.1", "6.2"}:
         pattern = r"(?:прошу|просим)[^\n]{0,150}(?:направить|предоставить)[^\n]{0,50}(?:коммерческое|ценовое) предложение"
         request = ctx.first_ok("request") or _find(ctx, pattern)
-        if request:
+        if request is None:
+            unreadable = any(f.role == "request" and not f.ok for f in ctx.files)
+            res.add(
+                "Запрос КП",
+                INSUFFICIENT if unreadable else NOT_REQUIRED,
+                "Запрос приложен, но его текст не прочитан."
+                if unreadable
+                else "Запрос КП необязателен. Читаемый запрос в пакете не обнаружен.",
+            )
+        elif code == "6.1":
             match = _match(pattern, request.text)
             res.add(
                 "Запрос КП",
                 OK,
-                f"В пакете найден материал запроса: {request.name}.",
-                _evidence(res, request, match.group(0)) if match else None,
+                f"Найден запрос: {request.name}.",
+                _evidence(res, request, match[0]) if match else None,
             )
-        res.add(
-            "Требования к запросу и связь с ответами",
-            INSUFFICIENT if request else CLARIFY,
-            "Нужно подтвердить применимость п. 6.5 и связать запрос с отдельными ответами."
-            if res.epoz
-            else "Пункт 6.5 Приложения №5 не найден в редакции ЕПоЗ этой проверки.",
-        )
+        else:
+            await _check_payment_appendix(ctx, res, conditions, request)
+            if not res.items:
+                res.add(
+                    "Оплата в запросе КП",
+                    INSUFFICIENT,
+                    "Не установлен код ОКПД2 или применимый предел оплаты из Приложения №14.",
+                )
     elif code == "7.5":
         subject = _field(conditions, CONDITION_FIELDS["Предмет"])
         quantity = _field(conditions, CONDITION_FIELDS["Объём"])

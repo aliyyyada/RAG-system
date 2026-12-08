@@ -91,6 +91,10 @@ export const checkApi = {
   start: (form: FormData) => api<CheckRun>('/checks', { form }),
   current: () => api<{ run: CheckRun | null }>('/checks/current'),
   preview: (runId: number, fileId: number) => api<{ text: string }>(`/checks/${runId}/files/${fileId}/text`),
+  pdfPage: (runId: number, fileId: number, page: number, quote: string) =>
+    api<{ image: string; highlighted: boolean }>(`/checks/${runId}/files/${fileId}/page/${page}`, {
+      method: 'POST', body: { quote },
+    }),
   exportReport: (runId: number) => downloadFile(`/checks/${runId}/report.xlsx`, `epoz-${runId}.xlsx`),
   download: (runId: number, fileId: number, filename: string) =>
     downloadFile(`/checks/${runId}/files/${fileId}`, filename),

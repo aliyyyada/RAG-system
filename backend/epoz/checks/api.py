@@ -10,12 +10,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import shutil
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+import pdfplumber
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -305,6 +309,65 @@ async def download_file(
     ):
         raise _err(404, "not_found", "Файл проверки не найден")
     return FileResponse(path, filename=file.name, headers={"Cache-Control": "private, no-store"})
+
+
+_pdf_render_lock = Lock()
+
+
+def _render_pdf_page(path: Path, number: int, quote: str) -> dict[str, Any]:
+    with _pdf_render_lock, pdfplumber.open(path) as pdf:
+        if number > len(pdf.pages):
+            raise _err(404, "not_found", "Страница PDF не найдена")
+        page = pdf.pages[number - 1]
+        if not page.width or not page.height:
+            raise _err(422, "pdf_preview_failed", "Некорректный размер страницы PDF")
+        image = page.to_image(width=max(1, min(1100, round(1650 * page.width / page.height))))
+        words = page.extract_words()
+        needle = quote.casefold().split()
+        tokens = [word["text"].casefold() for word in words]
+        matches = [
+            i
+            for i in range(len(words) - len(needle) + 1)
+            if needle and tokens[i : i + len(needle)] == needle
+        ]
+        if len(matches) == 1:
+            for word in words[matches[0] : matches[0] + len(needle)]:
+                image.draw_line(
+                    [(word["x0"], word["bottom"]), (word["x1"], word["bottom"])],
+                    stroke="#a87522",
+                    stroke_width=2,
+                )
+        result = io.BytesIO()
+        image.save(result, format="PNG")
+        return {
+            "image": base64.b64encode(result.getvalue()).decode("ascii"),
+            "highlighted": len(matches) == 1,
+        }
+
+
+@router.post("/{run_id}/files/{file_id}/page/{number}")
+async def preview_pdf_page(
+    run_id: int,
+    file_id: int,
+    number: int,
+    principal: CheckUser,
+    session: SessionDep,
+    settings: SettingsDep,
+    response: Response,
+    quote: Annotated[str, Body(embed=True, max_length=4000)] = "",
+) -> dict[str, Any]:
+    original = await download_file(run_id, file_id, principal, session, settings)
+    path = Path(original.path)
+    if path.suffix.casefold() != ".pdf" or number < 1:
+        raise _err(404, "not_found", "Страница PDF не найдена")
+    try:
+        data = await asyncio.to_thread(_render_pdf_page, path, number, quote)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _err(422, "pdf_preview_failed", "Не удалось показать страницу PDF") from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return data
 
 
 @router.delete("/{run_id}", status_code=status.HTTP_204_NO_CONTENT)

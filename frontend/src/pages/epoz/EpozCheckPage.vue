@@ -202,6 +202,17 @@ const reportCounts = computed(() => {
 })
 const statusForReport = (status: CheckStatus | null) =>
   st(status === 'manual' || status === 'clarify' ? 'insufficient' : status)
+const requirementText = (result: CheckResult) =>
+  result.description.replace(/^Инструкция «Проверка\(1\)\.docx», п\. [\d.]+\. /u, '')
+const resultSummary = (result: CheckResult) => {
+  const relevant = result.status === 'fail'
+    ? result.items.filter(item => item.status === 'fail')
+    : result.items.filter(item => ['insufficient', 'clarify', 'manual'].includes(item.status))
+  if (!['fail', 'insufficient', 'clarify', 'manual'].includes(result.status ?? '') || !relevant.length)
+    return result.summary
+  const summary = relevant.slice(0, 2).map(item => item.note || item.label).join(' ')
+  return summary.length > 360 ? summary.slice(0, 359).trimEnd() + '…' : summary
+}
 const winnerLabel = computed(() => {
   const current = run.value
   const file = current?.files.find(f => f.is_winner)
@@ -391,15 +402,15 @@ async function exportReport(id: number) {
                 <button class="crit-h" type="button" :aria-expanded="selectedResult?.code === r.code" @click="toggle(r.code)">
                   <span class="crit-title">{{ r.code }} {{ r.title }}</span>
                   <span class="badge" :class="statusForReport(r.status).cls">{{ statusForReport(r.status).text }}</span>
-                  <span v-if="r.summary" class="crit-summary small">{{ r.summary }}</span>
+                  <span v-if="r.summary" class="crit-summary small">{{ resultSummary(r) }}</span>
                 </button>
                 <div v-if="selectedResult?.code === r.code" class="crit-b small">
-                  <p v-if="r.description"><b>Требование.</b> {{ r.description }}</p>
+                  <p v-if="r.description"><b>Требование.</b> {{ requirementText(r) }}</p>
                   <details v-if="r.items.length || r.epoz.length" class="rule-details">
                     <summary>Детали проверки</summary>
                     <ul v-if="r.items.length">
                       <li v-for="(item, index) in r.items" :key="index">
-                        <b>{{ item.label }}</b> · {{ st(item.status).text }}<template v-if="item.note">. {{ item.note }}</template>
+                        <b>{{ item.label }}</b> <span class="badge detail-status" :class="st(item.status).cls">{{ st(item.status).text }}</span><template v-if="item.note">. {{ item.note }}</template>
                       </li>
                     </ul>
                     <ul v-if="r.epoz.length">
@@ -474,4 +485,5 @@ summary { cursor: pointer; }
 .crit-summary { flex: 1 1 100%; }
 .crit-b p { margin: 0 0 6px; }
 .rule-details ul { padding-left: 18px; }
+.detail-status { margin-inline: 4px; font-size: 0.75rem; font-weight: 500; }
 </style>

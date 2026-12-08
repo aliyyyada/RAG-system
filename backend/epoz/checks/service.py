@@ -23,7 +23,13 @@ from app.core.flags import get_flag
 from app.models import AuthSession
 from epoz import loader
 from epoz.checks.criteria_data import CRITERIA
-from epoz.checks.customer_data import CUSTOMER_CRITERIA, PREFIX, PROFILE, criterion_number
+from epoz.checks.customer_data import (
+    CUSTOMER_CRITERIA,
+    PREFIX,
+    PROFILE,
+    REQUIREMENTS,
+    criterion_number,
+)
 from epoz.checks.roles import ROLES
 from epoz.models import CheckCriterion, CheckFile, CheckResult, CheckRun
 
@@ -165,7 +171,9 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
                 "block": c.block,
                 "block_title": c.block_title,
                 "title": c.title,
-                "description": c.description,
+                "description": REQUIREMENTS[criterion_number(c.code)][1]
+                if c.code.startswith(PREFIX) and criterion_number(c.code) in REQUIREMENTS
+                else c.description,
                 "status": r.status if r else None,
                 "summary": r.summary if r else "",
                 "items": d.get("items", []),

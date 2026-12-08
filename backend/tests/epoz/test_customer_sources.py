@@ -251,3 +251,20 @@ async def test_goz_section_requires_confirmed_goz(category: str, status: str) ->
 
     assert res.finish("").status == status
     assert not res.epoz
+
+
+def test_grouped_invoices_keep_supplier_identity_per_page() -> None:
+    from epoz.checks.customer_rules import _offer_records
+    from epoz.checks.pkg import ChunkRef
+
+    first = "Счет на оплату №446 от 20 августа 2026\nПоставщик ИНН 5401971560\nПокупатель ИНН 7452027843"
+    second = "Поставщик ИНН 7816111276\nСчет №1877/А от 19.08.2026 Покупатель: ИНН 7452027843"
+    third = "Счет на оплату № УИ-4056\nПоставщик ИНН 5834061225\nПокулатель ИНН 7452027843"
+    file = document(1, "\n".join((first, second, third)), "kp")
+    file.chunks = [ChunkRef(i, i, text, i) for i, text in enumerate((first, second, third), 1)]
+
+    assert [inn for _, inn, _, _ in _offer_records(SimpleNamespace(files=[file]))] == [
+        "5401971560",
+        "7816111276",
+        "5834061225",
+    ]

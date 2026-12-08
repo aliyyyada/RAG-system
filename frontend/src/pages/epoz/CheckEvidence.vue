@@ -27,6 +27,20 @@ watch(() => [props.runId, props.file.id] as const, async ([runId, fileId], _, on
 
 watch(() => props.quotes, () => { active.value = 0 })
 const quote = computed(() => props.quotes[active.value])
+const pdf = ref<{ image: string; highlighted: boolean } | null>(null)
+const showText = ref(false)
+watch(quote, async (current, _, onCleanup) => {
+  pdf.value = null
+  let obsolete = false
+  onCleanup(() => { obsolete = true })
+  if (!props.file.name.toLowerCase().endsWith('.pdf')) return
+  try {
+    const page = await checkApi.pdfPage(props.runId, props.file.id, current?.page ?? 1, current?.text.slice(0, 4000) ?? '')
+    if (!obsolete) pdf.value = page
+  } catch {
+    // When the original cannot be rendered, the extracted text remains available.
+  }
+}, { immediate: true })
 const parts = computed(() => {
   const words = quote.value?.text.trim().split(/\s+/).filter(Boolean) ?? []
   const page = quote.value?.page
@@ -74,8 +88,15 @@ async function download() {
       <button class="btn btn-secondary" type="button" @click="download">Скачать оригинал</button>
     </div>
     <p v-if="error" class="small" role="alert">{{ error }}</p>
-    <p v-if="loading" class="small" role="status">Открываем текст…</p>
-    <template v-else>
+    <template v-if="pdf && !showText">
+      <img class="pdf-page" :src="'data:image/png;base64,' + pdf.image" :alt="'Страница ' + (quote?.page ?? 1) + ' оригинала PDF'" />
+      <blockquote v-if="quote?.text && !pdf.highlighted"><mark>{{ quote.text }}</mark></blockquote>
+    </template>
+    <button v-if="pdf" class="btn btn-secondary btn-sm" type="button" @click="showText = !showText">
+      {{ showText ? 'Страница оригинала' : 'Извлечённый текст' }}
+    </button>
+    <p v-if="loading && (!pdf || showText)" class="small" role="status">Открываем текст…</p>
+    <template v-if="!loading && (!pdf || showText)">
       <p v-if="quote?.text && !parts.marked" class="small">Цитата из отчёта. Точное место в извлечённом тексте не найдено.</p>
       <blockquote v-if="quote?.text && !parts.marked"><mark>{{ quote.text }}</mark></blockquote>
       <pre v-if="text" ref="viewer" tabindex="0" aria-label="Извлечённый текст документа">{{ parts.before }}<mark v-if="parts.marked">{{ parts.marked }}</mark>{{ parts.after }}</pre>
@@ -90,4 +111,5 @@ async function download() {
 pre { max-height: 48vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 0; padding: 8px; background: var(--surface-2); }
 mark { background: #ffe083; color: #242424; }
 blockquote { margin: 8px 0; }
+.pdf-page { display: block; width: 100%; height: auto; margin-block: 8px; }
 </style>

@@ -46,13 +46,15 @@ def _excerpts(file: FileData) -> list[tuple[ChunkRef, str]]:
     excerpts = []
     for chunk in file.chunks:
         content = norm_ws(chunk.text)
-        match = DELIVERY.search(content)
+        match = re.search(
+            r"место\s+поставки|до\s+склада|за\s+сч[её]т\s+(?:поставщика|покупателя)", content, re.I
+        )
+        priority = 0 if match else 1
+        match = match or DELIVERY.search(content)
         if match:
             start = max(0, match.start() - 70)
-            excerpts.append((chunk, content[start : start + FRAGMENT_CHARS]))
-        if len(excerpts) == 2:
-            break
-    return excerpts
+            excerpts.append((priority, chunk, content[start : start + FRAGMENT_CHARS]))
+    return [(chunk, text) for _, chunk, text in sorted(excerpts, key=lambda item: item[0])[:2]]
 
 
 def _evidence(
