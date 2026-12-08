@@ -1402,7 +1402,7 @@ def _price_from_total(text: str) -> tuple[Decimal, str] | None:
 def _item_index(file: FileData) -> dict[str, list[tuple[list[str], str, str, str]]]:
     result: dict[str, list[tuple[list[str], str, str, str]]] = {}
     columns = (
-        r"^(?:наименование(?:продукции|товара|работ|каждойединицы)?$|товары|номенклатура)",
+        r"^(?:наименование(?:продукции|товара|работ|каждойединицы)?(?:поенс)?$|товары|номенклатура)",
         r"^ед\.?изм",
         r"кол-?во|количеств",
         r"^ценазаед|^ценаед",
@@ -1417,16 +1417,54 @@ def _winner_positions(res: Res, offer: FileData, text: str, contract: FileData) 
     offered = _item_index(replace(offer, tables=md_tables(text)))
     ordered = _item_index(contract)
     checked = 0
-    for name in sorted(offered.keys() & ordered.keys()):
-        if len(offered[name]) != 1 or len(ordered[name]) != 1:
+    pairs = [
+        (offered[name][0], ordered[name][0])
+        for name in sorted(offered.keys() & ordered.keys())
+        if len(offered[name]) == len(ordered[name]) == 1
+    ]
+    article_pattern = r"(?<!\d)\d{4}\s*[-–—]\s*\d{4}(?!\d)"
+    contract_articles = {}
+    for items in ordered.values():
+        for item in items:
+            for article in set(
+                re.sub(r"\s+", "", part).replace("–", "-").replace("—", "-")
+                for part in re.findall(article_pattern, " ".join(item[0]))
+            ):
+                contract_articles.setdefault(article, []).append(item)
+    for article, items in contract_articles.items():
+        if len(items) != 1 or any(second == items[0] for _, second in pairs):
             continue
-        first, unit, qty, price = offered[name][0]
-        second, contract_unit, contract_qty, contract_price = ordered[name][0]
+        candidates = [item for name, rows in offered.items() for item in rows if article in name]
+        if (
+            not candidates
+            and offer.scanned
+            and _match(r"товары.{0,70}кол-?во.{0,40}ед\.?.{0,30}цена.{0,30}сумма", text)
+        ):
+            code = r"\s*[-–—]\s*".join(map(re.escape, article.split("-")))
+            for match in re.finditer(
+                rf"(?<!\d){code}(?!\d)[^\n]{{0,150}}?\s+(\d+)\s+[\[|]?\s*(шт|кг|г)\s+(\d+[.,]\d{{2}})\s+(\d[\d ]*[.,]\d{{2}})",
+                text,
+                re.I,
+            ):
+                quantity, unit, price, total = match.groups()
+                price_value, total_value = parse_ru_number(price), parse_ru_number(total)
+                if (
+                    price_value is not None
+                    and total_value is not None
+                    and int(quantity) * price_value == total_value
+                ):
+                    candidates.append(([match[0]], unit, quantity, price))
+        if len(candidates) == 1 and not any(first == candidates[0] for first, _ in pairs):
+            pairs.append((candidates[0], items[0]))
+    for (first, unit, qty, price), (second, contract_unit, contract_qty, contract_price) in pairs:
         a, b = _quantity(qty, unit), _quantity(contract_qty, contract_unit)
         if not a or not b or a[1] != b[1]:
             continue
         checked += 1
-        _row_evidence(res, offer, first)
+        if len(first) == 1:
+            _evidence(res, offer, first[0])
+        else:
+            _row_evidence(res, offer, first)
         proof = _row_evidence(res, contract, second)
         res.add(
             "Количество связанной позиции",
