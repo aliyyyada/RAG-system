@@ -67,6 +67,7 @@ class FileData:
     chunks: list[ChunkRef] = field(default_factory=list)
     tables: list[list[list[str]]] = field(default_factory=list)
     extracted: dict[str, Any] = field(default_factory=dict)
+    source_text: str = ""
 
     @property
     def ok(self) -> bool:
@@ -216,7 +217,8 @@ async def load_files(session: AsyncSession, run: CheckRun) -> list[FileData]:
             full = await session.scalar(
                 select(DocumentFile.text).where(DocumentFile.document_id == cf.document_id)
             )
-            fd.text = clean_text(full or "") or "\n\n".join(c.text for c in chunks)
+            fd.source_text = full or ""
+            fd.text = clean_text(fd.source_text) or "\n\n".join(c.text for c in chunks)
             fd.tables = md_tables(fd.text)
         out.append(fd)
     return out

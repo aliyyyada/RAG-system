@@ -13,7 +13,7 @@ from app.core.flags import get_flag
 from epoz import loader, okpd2, okved2
 from epoz.checks.customer_llm import compare_delivery, compare_okpd2_name, review_goz_clause
 from epoz.checks.extract import DAYS_RE, payment_clauses
-from epoz.checks.pkg import FileData
+from epoz.checks.pkg import FileData, clean_text
 from epoz.checks.rules import CLARIFY, FAIL, INSUFFICIENT, NOT_REQUIRED, OK, WARN, Ctx, Res
 from epoz.checks.textutil import INN_RE, KPP_RE, md_tables, norm_ws, parse_ru_number, sq
 
@@ -21,6 +21,12 @@ NOTE = r"пояснительная\s+записка"
 CONDITIONS = r"^основные\s+условия\s+закупки\s*$"
 COMPETITION = r"^конкурентный лист(?:\s+и\s+заключение|\s+к\s+заявке|\s*$)"
 CONTRACT = r"^(?:договорное\s+письмо|договор\s*(?:№|поставки|оказания|подряда))|настоящее письмо считать договорным"
+REQUEST_TITLE = r"запрос\s+(?:КП|цен|коммерческих предложений)|ЗКП"
+REQUEST_ACTION = (
+    r"(?:прошу|просим)[^\n]{0,150}(?:направить|предоставить)"
+    r"[^\n]{0,50}(?:коммерческое|ценовое) предложение"
+)
+DECLARED_ATTACHMENTS = r"^приложения\s*:\s*([\s\S]+?)(?=^\s*(?:основные условия закупки\s*$|--- стр\. |#{1,6}[ \t])|\Z)"
 CONDITION_FIELDS = {
     "Предмет": r"предмет\s+(?:договора|закупки)",
     "Объём": r"объ[её]м\s+закупаемой",
@@ -266,9 +272,7 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
         )
     _registry(ctx, res, note)
     _competition_result(ctx, res, note, competition)
-    declared = _match(
-        r"^приложения\s*:\s*([\s\S]+?)(?=^\s*основные условия закупки\s*$|\Z)", note.text
-    )
+    declared = _match(DECLARED_ATTACHMENTS, note.text)
     if not declared:
         res.add("Приложения", INSUFFICIENT, "В записке не извлечён перечень приложений.")
         return
@@ -339,22 +343,27 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
     )
     for reference in references:
         label, number, date = reference.groups()
-        pattern = rf"\b{re.escape(number)}\s*(?:от\s*)?{re.escape(date)}"
-        proof_file = next(
+        heading = (
+            REQUEST_TITLE
+            if label.casefold() == "запрос кп"
+            else (r"СоЗ|справка\s+о\s+закупке|сведения\s+о\s+закупке")
+        )
+        pattern = rf"^[ \t]*(?:#+[ \t]*)?(?:{heading})[ \t]*(?:№[ \t]*)?{re.escape(number)}\s*(?:от\s*)?{re.escape(date)}"
+        proof = next(
             (
-                file
-                for file in ctx.files
-                if file.ok and file.id != note.id and _match(pattern, file.text)
+                (file, match[0])
+                for file, text in _attachment_texts(ctx, note)
+                if (match := _match(pattern, text))
             ),
             None,
         )
-        if proof_file:
-            match = _match(pattern, proof_file.text)
+        if proof:
+            proof_file, excerpt = proof
             res.add(
                 f"{label} №{number}",
                 OK,
                 f"Найдено в «{proof_file.name}».",
-                _evidence(res, proof_file, match[0]),
+                _evidence(res, proof_file, clean_text(excerpt)),
             )
         else:
             res.add(
@@ -362,6 +371,40 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
                 INSUFFICIENT,
                 f"Отдельный фрагмент с номером и датой {date} пока не подтверждён.",
             )
+
+
+def _attachment_texts(ctx: Ctx, note: FileData | None):
+    for file in ctx.files:
+        if not file.ok:
+            continue
+        text = file.source_text or file.text
+        if note is not None and file.id == note.id:
+            listing = _match(DECLARED_ATTACHMENTS, text)
+            if listing:
+                # Перечень приложений даёт ссылку на документ. Его текст ищем отдельно.
+                text = text[: listing.start()] + "\n" + text[listing.end() :]
+        yield file, text
+
+
+def _find_request(ctx: Ctx, note: FileData | None) -> tuple[FileData, str] | None:
+    title = rf"^[ \t]*(?:#+[ \t]*)?(?:{REQUEST_TITLE})(?=[ \t]*(?:[:№]|\d|на\b|по\b|$))[^\n]*"
+    for file, text in _attachment_texts(ctx, note):
+        for page in re.split(r"(?m)^--- стр\. \d+ ---[ \t]*$", text):
+            body = _match(title, page) or _match(REQUEST_ACTION, page)
+            if body:
+                # У встроенного запроса проверяем его условия, а не условия соседних документов.
+                if file.role != "request":
+                    section = re.split(
+                        r"(?im)\n(?:#+[ \t]*)?(?:основные условия закупки|"
+                        r"приложение[ \t]+№|конкурентный лист|сч[её]т на оплату)",
+                        page[body.start() :],
+                        maxsplit=1,
+                    )[0]
+                    file = replace(file, text=clean_text(section))
+                return file, clean_text(body[0])
+        if file.role == "request" and (note is None or file.id != note.id):
+            return file, ""
+    return None
 
 
 def _competition_result(
@@ -1329,9 +1372,7 @@ def _offer_records(ctx: Ctx):
             start = header.start() if index else 0
             end = headers[index + 1].start() if index + 1 < len(headers) else len(section)
             text = section[start:end]
-            supplier_area = re.split(
-                r"(?i)\b(?:поку[пл]атель|заказчик|плательщик)\b", text, maxsplit=1
-            )[0]
+            supplier_area = _offer_seller(text)
             inns = {m[1] for m in INN_RE.finditer(supplier_area)}
             if not inns and file.scanned:
                 for m in re.finditer(r"\bWHH\s+(\d{10})\s+КП[ПИ]\s+\d{9}\b", supplier_area):
@@ -1348,6 +1389,10 @@ def _offer_records(ctx: Ctx):
                         inns.add(m[1])
             if len(inns) == 1:
                 yield file, next(iter(inns)), text, header[0]
+
+
+def _offer_seller(text: str) -> str:
+    return re.split(r"(?i)\b(?:поку[пл]атель|заказчик|плательщик)\b", text, maxsplit=1)[0]
 
 
 def _threshold(
@@ -1421,6 +1466,9 @@ def _threshold(
         )
 
 
+LEDGER_ORG = r'(?:ООО|АО|ПАО|ИП)\s*(?:[а-яё]{1,12}\s+){0,3}["«“]([^"»”]+)["»”]'
+
+
 def _suppliers(competition: FileData | None) -> list[str]:
     if not competition:
         return []
@@ -1428,7 +1476,7 @@ def _suppliers(competition: FileData | None) -> list[str]:
     for table in competition.tables:
         for row in table[:5]:
             for cell in row:
-                org = _match(r'(?:ООО|АО|ПАО|ИП)\s*["«]([^"»]+)["»]', cell)
+                org = _match(LEDGER_ORG, cell)
                 if org:
                     names.add(org.group(1))
     return sorted(names)
@@ -1436,6 +1484,10 @@ def _suppliers(competition: FileData | None) -> list[str]:
 
 def _org_key(name: str) -> str:
     return re.sub(r"[^а-яёa-z0-9]", "", name.casefold())
+
+
+def _offer_org_key(name: str) -> str:
+    return _org_key(name).translate(str.maketrans("abcehkmoptxy", "авсенкмортху"))
 
 
 def _named_quotes(file: FileData, company: str) -> str | None:
@@ -1493,47 +1545,108 @@ def _compare_offer_subject(ctx: Ctx, res: Res, conditions: FileData | None) -> N
 
 def _compare_ledger(ctx: Ctx, res: Res, competition: FileData) -> None:
     names = _suppliers(competition)
-    offers = [f for f in ctx.role("kp") if f.ok]
+    offers = list(_offer_records(ctx))
     for name in names:
         ledger_ref = _evidence(res, competition, name)
-        match = next(
-            ((offer, found) for offer in offers if (found := _named_quotes(offer, name))), None
-        )
-        if match:
-            _evidence(res, *match)
+        matches = [
+            (offer, inn, text, header)
+            for offer, inn, text, header in offers
+            if any(
+                _offer_org_key(company) == _offer_org_key(name)
+                for company in re.findall(r'["«“*]([^"«»“”*\n]{2,100})["»”*]', _offer_seller(text))
+            )
+        ]
         res.add(
             "Поставщик в конкурентном листе",
-            OK if match else INSUFFICIENT,
+            OK if len(matches) == 1 else INSUFFICIENT,
             f"«{name}»: "
             + (
-                "наименование найдено в приложении с КП."
-                if match
-                else "нет уверенного соответствия отдельному КП."
+                f"найдено отдельное предложение, ИНН {matches[0][1]}."
+                if len(matches) == 1
+                else f"однозначная связь с КП не подтверждена, найдено совпадений: {len(matches)}."
             ),
             ledger_ref,
         )
-        dedicated = [
-            offer
-            for offer in offers
-            if _named_quotes(offer, name)
-            and _match(
-                r"^\s*(?:коммерческое предложение|сч[её]т на оплату)(?:\s*№|\s*$)", offer.text[:240]
-            )
-            and len({m[1] for m in INN_RE.finditer(offer.text)}) == 1
-        ]
-        if len(dedicated) == 1:
-            _ledger_prices(res, competition, name, dedicated[0])
+        if len(matches) == 1:
+            offer, _, text, header = matches[0]
+            _evidence(res, offer, header)
+            _ledger_prices(res, competition, name, replace(offer, tables=md_tables(text)))
+            _ledger_offer_total(res, competition, name, offer, text)
     if not any(i["label"] == "Цена поставщика за единицу" for i in res.items):
         res.add(
             "Позиции, объёмы и цены",
             INSUFFICIENT,
-            "Для сверки цены нужны отдельное предложение поставщика и однозначная связь его строк с колонкой поставщика в листе.",
+            "По отдельным строкам КП пока не подтверждены артикул, количество и цена за единицу.",
         )
     res.add(
         "Полнота сопоставления КП и листа",
         INSUFFICIENT,
         "Для полной сверки нужно подтвердить состав всех КП, характеристики, объёмы и состав цены по каждой позиции.",
     )
+
+
+def _ledger_offer_total(
+    res: Res, ledger: FileData, supplier: str, offer: FileData, text: str
+) -> None:
+    """Reconcile the supplier column with the tax-inclusive total for that invoice only."""
+    gross = {
+        amount: match[0]
+        for match in re.finditer(
+            r"(?:всего\s+к\s+оплате|сумма\s+сч[её]та|итого\s+с\s+НДС)\s*:\s*(\d[\d \u00a0]*[.,]\d{2})(?!\d)",
+            text,
+            re.I,
+        )
+        if (amount := parse_ru_number(match[1])) is not None
+    }
+    if len(gross) != 1:
+        return
+    for table in ledger.tables:
+        start = next((i for i, row in enumerate(table) if _ordinal(row) == 1), 0)
+        if not start:
+            continue
+        width = len(table[start])
+        header = [
+            norm_ws(" ".join(row[j] for row in table[:start] if j < len(row))) for j in range(width)
+        ]
+        price_columns = [
+            i
+            for i, label in enumerate(header)
+            if (company := _match(LEDGER_ORG, label))
+            and _org_key(company[1]) == _org_key(supplier)
+            and _match(r"цен[аы]\s+[сc]\s+ндс\b", label)
+        ]
+        qty_columns = [
+            i for i, label in enumerate(header) if _match(r"кол-?во|количеств", sq(label))
+        ]
+        if len(price_columns) != 1 or len(qty_columns) != 1:
+            continue
+        totals = []
+        rows = [row for row in table[start:] if _ordinal(row) is not None]
+        for row in rows:
+            if len(row) != width:
+                break
+            qty, price = (parse_ru_number(row[i]) for i in (qty_columns[0], price_columns[0]))
+            if qty is None or price is None:
+                break
+            totals.append(qty * price)
+        if len(totals) != len(rows) or [_ordinal(row) for row in rows] != list(
+            range(1, len(rows) + 1)
+        ):
+            continue
+        stated, excerpt = next(iter(gross.items()))
+        expected = sum(totals, Decimal(0))
+        _evidence(res, offer, excerpt)
+        proof = _row_evidence(res, ledger, rows[0])
+        for row in rows[1:]:
+            _row_evidence(res, ledger, row)
+        res.add(
+            "Итог по поставщику",
+            OK if expected == stated else INSUFFICIENT,
+            f"«{supplier}»: счёт {stated} руб., по ценам и объёмам листа {expected} руб."
+            + (" Требуется проверить состав суммы." if expected != stated else ""),
+            proof,
+        )
+        return
 
 
 def _ledger_prices(res: Res, competition: FileData, supplier: str, offer: FileData) -> None:
@@ -1822,6 +1935,8 @@ def _compare_winner_terms(
     text: str,
     contract: FileData,
     code: str,
+    *,
+    agreed_payment: bool = False,
 ) -> None:
     """Сравниваем только однозначные условия и сохраняем доказательства из обоих файлов."""
     if code in {"5.1", "5.5"}:
@@ -1870,6 +1985,28 @@ def _compare_winner_terms(
         for file, value in ((offer, left), (contract, right)):
             if value:
                 _evidence(res, file, value[1])
+        if label == "Срок оплаты" and agreed_payment and left is None and right is not None:
+            clauses = re.findall(r"(?im)^\s*(?:условия|форма)\s+оплаты\s*[:–—-]\s*([^\n]+)", text)
+            other_payment = _match(
+                r"^[ \t]*(?:оплатить|плат[её]ж|предоплата|аванс|"
+                r"окончательный расч[её]т|срок оплаты)\b",
+                text,
+            )
+            if (
+                len(clauses) == 1
+                and not other_payment
+                and re.fullmatch(
+                    r"100\s*%\s*(?:предоплата|предварительная\s+оплата)[.\s]*", clauses[0], re.I
+                )
+                and _match(r"100\s*%\s*(?:предоплат\w*|предварительн\w+\s+оплат\w*)", right[1])
+            ):
+                res.add(
+                    label,
+                    NOT_REQUIRED,
+                    f"В КП указана 100% предоплата. Срок согласован в основных условиях и договоре: {right[1]}",
+                    _evidence(res, offer, clauses[0]),
+                )
+                continue
         if not left or not right:
             missing = (
                 "КП и договоре" if not left and not right else "КП" if not left else "договоре"
@@ -2140,7 +2277,10 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         if code in {"5.1", "5.3", "5.5"}:
             selected = _winning_offer(ctx, res, contract, note)
             if selected and contract:
-                _compare_winner_terms(res, *selected, contract, code)
+                agreed_payment = code == "5.1" and any(
+                    item["label"] == "Оплата" and item["status"] == OK for item in res.items
+                )
+                _compare_winner_terms(res, *selected, contract, code, agreed_payment=agreed_payment)
         if code == "7.1":
             subject_matches = _compare_subject(res, conditions, contract)
             _compare_quantity(res, conditions, contract, subject_matches)
@@ -2154,43 +2294,30 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
     elif code in {"1.4", "6.4", "6.5"}:
         _threshold(ctx, res, note, competition, code)
     elif code in {"6.1", "6.2"}:
-        pattern = r"(?:прошу|просим)[^\n]{0,150}(?:направить|предоставить)[^\n]{0,50}(?:коммерческое|ценовое) предложение"
-        request = next(
-            (
-                f
-                for f in ctx.files
-                if f.ok
-                and (
-                    f.role == "request"
-                    or f.role_detected == "request"
-                    or _match(
-                        r"^\s*(?:запрос\s+(?:КП|цен|коммерческих предложений)|ЗКП)(?=\s|№|$)",
-                        f.text[:1500],
-                    )
-                    or _match(pattern, f.text)
-                )
-            ),
-            None,
-        )
-        if request is None:
+        found = _find_request(ctx, note)
+        if found is None:
             unreadable = any(f.role == "request" and not f.ok for f in ctx.files)
+            attachments = _match(DECLARED_ATTACHMENTS, note.text) if note else None
+            declared = attachments and _match(REQUEST_TITLE, attachments[1])
             res.add(
                 "Запрос КП",
-                INSUFFICIENT if unreadable else NOT_REQUIRED,
+                INSUFFICIENT if unreadable or declared else NOT_REQUIRED,
                 "Запрос приложен, но его текст не прочитан."
                 if unreadable
+                else "Запрос указан в приложениях к записке. Текст самого запроса в пакете не найден."
+                if declared
                 else "Запрос КП необязателен. Читаемый запрос в пакете не обнаружен.",
             )
         elif code == "6.1":
-            match = _match(pattern, request.text)
+            request, excerpt = found
             res.add(
                 "Запрос КП",
                 OK,
                 f"Найден запрос: {request.name}.",
-                _evidence(res, request, match[0]) if match else None,
+                _evidence(res, request, excerpt) if excerpt else None,
             )
         else:
-            await _check_payment_appendix(ctx, res, conditions, request)
+            await _check_payment_appendix(ctx, res, conditions, found[0])
             if not res.items:
                 res.add(
                     "Оплата в запросе КП",

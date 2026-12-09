@@ -14,7 +14,7 @@ from epoz.checks.customer_rules import (
     _winner_comparison,
     _winner_positions,
 )
-from epoz.checks.pkg import FileData
+from epoz.checks.pkg import ChunkRef, FileData, clean_text
 from epoz.checks.rules import Res
 from epoz.checks.textutil import md_tables
 
@@ -255,7 +255,6 @@ async def test_goz_section_requires_confirmed_goz(category: str, status: str) ->
 
 def test_grouped_invoices_keep_supplier_identity_per_page() -> None:
     from epoz.checks.customer_rules import _offer_records
-    from epoz.checks.pkg import ChunkRef
 
     first = "Счет на оплату №446 от 20 августа 2026\nПоставщик ИНН 5401971560\nПокупатель ИНН 7452027843"
     second = "Поставщик ИНН 7816111276\nСчет №1877/А от 19.08.2026 Покупатель: ИНН 7452027843"
@@ -267,6 +266,81 @@ def test_grouped_invoices_keep_supplier_identity_per_page() -> None:
         "5401971560",
         "7816111276",
         "5834061225",
+    ]
+
+
+def test_grouped_invoices_reconcile_with_tax_inclusive_supplier_columns() -> None:
+    from epoz.checks.customer_rules import _compare_ledger
+
+    ledger = document(
+        1,
+        "| № | Наименование | Кол-во | Посредник (Цена с НДС 22%) | Посредник (Цена с НДС 22%) |\n"
+        "|---|---|---|---|---|\n"
+        '| | | | ООО ПКФ "Точная Оснастка" | ООО "Первый" |\n'
+        "| 1 | Ключ | 5 | 12,20 | 11,00 |",
+        "competition",
+    )
+    a = 'Счет на оплату №12\nПоставщик: ООО ПКФ "Точная OCHACTKA", ИНН 5401971560\nПокупатель: ООО "Первый", ИНН 7452027843\nИтого с НДС: 61,00'
+    b = 'Счет на оплату №13\nПоставщик: ООО "Первый", ИНН 7816111276\nПокупатель: ООО "Точная Оснастка", ИНН 7452027843\nВсего к оплате: 55,00'
+    offer = document(2, f"{a}\n{b}", "kp")
+    offer.chunks = [ChunkRef(i, i, text, i) for i, text in enumerate((a, b), 1)]
+    res = Res()
+
+    _compare_ledger(SimpleNamespace(files=[ledger, offer]), res, ledger)
+
+    for label in ("Поставщик в конкурентном листе", "Итог по поставщику"):
+        assert [item["status"] for item in res.items if item["label"] == label] == ["ok", "ok"]
+    assert {q["page"] for q in res.quotes if q["file_id"] == offer.id} == {1, 2}
+
+
+@pytest.mark.parametrize("embedded", [True, False])
+async def test_declared_request_requires_its_own_text(embedded: bool) -> None:
+    from epoz.checks.customer_rules import _find_request, evaluate
+
+    text = (
+        "Пояснительная записка\nПриложения:\nЗапрос КП 26/02/175 от 19.08.2026\n"
+        "--- стр. 2 ---\nОсновные условия закупки\nОплата: 99 рабочих дней.\n"
+    )
+    if embedded:
+        text += "--- стр. 3 ---\n## Запрос КП №26/02/175 от 19.08.2026\nОплата: 7 рабочих дней."
+    note = document(1, clean_text(text), "note")
+    note.source_text = text
+    ctx = SimpleNamespace(files=[note], role=lambda _: [], run=SimpleNamespace(params={}))
+    found = _find_request(ctx, note)
+    if embedded:
+        assert found and "7 рабочих" in found[0].text and "99 рабочих" not in found[0].text
+    else:
+        assert found is None
+
+    result = await evaluate(ctx, "6.1")
+    attachment_result = await evaluate(ctx, "1.1")
+
+    assert result.status == ("ok" if embedded else "insufficient")
+    assert (
+        next(item for item in attachment_result.items if item["label"].startswith("Запрос КП"))[
+            "status"
+        ]
+        == result.status
+    )
+
+
+@pytest.mark.parametrize("agreed_payment", [True, False])
+def test_full_advance_quote_can_leave_the_payment_deadline_to_agreed_conditions(agreed_payment):
+    from epoz.checks.customer_rules import _compare_winner_terms
+
+    offer = document(1, "Условия оплаты: 100% предоплата.\nСрок поставки: 10 рабочих дней.", "kp")
+    contract = document(
+        2,
+        "Условия оплаты: 100% предварительная оплата в течение 10 рабочих дней со дня подписания договора.",
+        "contract",
+    )
+    res = Res()
+
+    _compare_winner_terms(res, offer, offer.text, contract, "5.1", agreed_payment=agreed_payment)
+
+    assert [item["status"] for item in res.items] == [
+        "ok",
+        "not_required" if agreed_payment else "insufficient",
     ]
 
 
