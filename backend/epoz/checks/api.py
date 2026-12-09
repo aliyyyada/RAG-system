@@ -13,7 +13,9 @@ import asyncio
 import base64
 import io
 import json
+import re
 import shutil
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Literal
@@ -21,6 +23,7 @@ from typing import Annotated, Any, Literal
 import pdfplumber
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, Response
+from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -314,6 +317,44 @@ async def download_file(
 _pdf_render_lock = Lock()
 
 
+@lru_cache(maxsize=32)
+def _preview_font(size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(str(Path(__file__).parent.parent / "assets" / "DejaVuSans.ttf"), size)
+
+
+def _fill_missing_cyrillic(page: Any, image: Any) -> None:
+    canvas = image.annotated
+    x_offset, y_offset = image.bbox[:2]
+    grayscale = canvas.convert("L")
+    for char in page.chars:
+        value = char["text"]
+        if not re.fullmatch(r"[а-яёА-ЯЁ]", value):
+            continue
+        x0, x1 = (round((char[key] - x_offset) * image.scale) for key in ("x0", "x1"))
+        y0, y1 = (round((char[key] - y_offset) * image.scale) for key in ("top", "bottom"))
+        if (
+            x0 < 0
+            or y0 < 0
+            or x1 > canvas.width
+            or y1 > canvas.height
+            or x1 - x0 < 3
+            or y1 - y0 < 4
+        ):
+            continue
+        # The PDF can carry Unicode text even when the viewer cannot paint the font.
+        # Test inside the glyph box to exclude cell borders and underlines.
+        if grayscale.crop((x0 + 1, y0 + 1, x1 - 1, y1 - 1)).getextrema()[0] < 225:
+            continue
+        font = _preview_font(max(5, min(160, y1 - y0)))
+        left, top, right, bottom = font.getbbox(value)
+        mask = Image.new("L", (right - left, bottom - top))
+        ImageDraw.Draw(mask).text((-left, -top), value, font=font, fill=255)
+        width, height = min(right - left, x1 - x0), min(bottom - top, y1 - y0)
+        if width and height:
+            mask = mask.resize((width, height), Image.Resampling.LANCZOS)
+            canvas.paste((25, 25, 25), (x0, y1 - height - min(1, y1 - y0 - height)), mask)
+
+
 def _render_pdf_page(path: Path, number: int, quote: str) -> dict[str, Any]:
     with _pdf_render_lock, pdfplumber.open(path) as pdf:
         if number > len(pdf.pages):
@@ -322,8 +363,13 @@ def _render_pdf_page(path: Path, number: int, quote: str) -> dict[str, Any]:
         if not page.width or not page.height:
             raise _err(422, "pdf_preview_failed", "Некорректный размер страницы PDF")
         image = page.to_image(width=max(1, min(1100, round(1650 * page.width / page.height))))
+        # OCR text can be invisible on purpose when a scanned sheet is the visual source.
+        if not any(
+            img["width"] * img["height"] >= page.width * page.height * 0.8 for img in page.images
+        ):
+            _fill_missing_cyrillic(page, image)
         words = page.extract_words()
-        needle = quote.casefold().split()
+        needle = re.sub(r"\s*\|\s*", " ", quote.casefold()).split()
         tokens = [word["text"].casefold() for word in words]
         matches = [
             i

@@ -388,7 +388,7 @@ const toggleGroup = (id: number) => {
           <p v-if="okvedError" class="small">Не удалось загрузить состояние справочника.</p>
           <p v-else-if="okved?.records" class="small">{{ okved.file }} · кодов {{ okved.records }}</p>
           <p v-else-if="okved" class="small">Справочник не загружен.</p>
-          <p class="small muted">Первый лист XLSX. Столбец A — код, столбец B — наименование. Храните коды как текст.</p>
+          <p class="small muted">Загрузите XLSX с колонками «Код ОКВЭД» и «Название» или «Наименование». Вводные строки и буквы разделов поддерживаются.</p>
           <label class="btn btn-secondary" style="cursor: pointer">Загрузить ОКВЭД2<input type="file" accept=".xlsx" :disabled="busy" style="display: none" @change="onOkved" /></label>
         </div>
       </div>

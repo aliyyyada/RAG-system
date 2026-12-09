@@ -29,16 +29,23 @@ watch(() => props.quotes, () => { active.value = 0 })
 const quote = computed(() => props.quotes[active.value])
 const pdf = ref<{ image: string; highlighted: boolean } | null>(null)
 const showText = ref(false)
-watch(quote, async (current, _, onCleanup) => {
+const pdfPageNumber = ref(1)
+const zoomed = ref(false)
+const isPdf = computed(() => props.file.name.toLowerCase().endsWith('.pdf'))
+const pdfError = ref(false)
+watch(quote, current => { pdfPageNumber.value = current?.page ?? 1 }, { immediate: true })
+watch([quote, pdfPageNumber], async ([current, pageNumber], _, onCleanup) => {
   pdf.value = null
+  pdfError.value = false
   let obsolete = false
   onCleanup(() => { obsolete = true })
-  if (!props.file.name.toLowerCase().endsWith('.pdf')) return
+  if (!isPdf.value) return
   try {
-    const page = await checkApi.pdfPage(props.runId, props.file.id, current?.page ?? 1, current?.text.slice(0, 4000) ?? '')
+    const page = await checkApi.pdfPage(props.runId, props.file.id, pageNumber,
+      pageNumber === (current?.page ?? 1) ? current?.text.slice(0, 4000) ?? '' : '')
     if (!obsolete) pdf.value = page
   } catch {
-    // When the original cannot be rendered, the extracted text remains available.
+    if (!obsolete) pdfError.value = true
   }
 }, { immediate: true })
 const parts = computed(() => {
@@ -56,6 +63,25 @@ const parts = computed(() => {
   const offset = start + match.index
   return { before: text.value.slice(0, offset), marked: match[0], after: text.value.slice(offset + match[0].length) }
 })
+
+const extractedBlocks = computed(() => {
+  const blocks: Array<{ lines: string[]; rows: string[][] }> = []
+  for (const line of text.value.split('\n')) {
+    if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+      const row = line.trim().slice(1, -1).split('|').map(cell => cell.trim())
+      if (row.every(cell => /^:?-{2,}:?$/.test(cell))) continue
+      const last = blocks[blocks.length - 1]
+      if (last?.rows.length) last.rows.push(row)
+      else blocks.push({ lines: [], rows: [row] })
+    } else {
+      const last = blocks[blocks.length - 1]
+      if (last && !last.rows.length) last.lines.push(line)
+      else blocks.push({ lines: [line], rows: [] })
+    }
+  }
+  return blocks
+})
+const hasTables = computed(() => extractedBlocks.value.some(block => block.rows.length))
 
 watch(parts, async () => {
   await nextTick()
@@ -89,17 +115,35 @@ async function download() {
     </div>
     <p v-if="error" class="small" role="alert">{{ error }}</p>
     <template v-if="pdf && !showText">
-      <img class="pdf-page" :src="'data:image/png;base64,' + pdf.image" :alt="'Страница ' + (quote?.page ?? 1) + ' оригинала PDF'" />
+      <div class="controls">
+        <button class="btn btn-secondary btn-sm" type="button" :disabled="pdfPageNumber <= 1" @click="pdfPageNumber--">Назад</button>
+        <span class="small">Стр. {{ pdfPageNumber }}<template v-if="file.pages"> из {{ file.pages }}</template></span>
+        <button class="btn btn-secondary btn-sm" type="button" :disabled="!file.pages || pdfPageNumber >= file.pages" @click="pdfPageNumber++">Дальше</button>
+        <button class="btn btn-secondary btn-sm" type="button" @click="zoomed = !zoomed">{{ zoomed ? 'По ширине' : 'Увеличить' }}</button>
+      </div>
+      <div class="pdf-scroll">
+        <img class="pdf-page" :class="{ zoomed }" :src="'data:image/png;base64,' + pdf.image" :alt="'Страница ' + pdfPageNumber + ' оригинала PDF'" />
+      </div>
       <blockquote v-if="quote?.text && !pdf.highlighted"><mark>{{ quote.text }}</mark></blockquote>
     </template>
     <button v-if="pdf" class="btn btn-secondary btn-sm" type="button" @click="showText = !showText">
       {{ showText ? 'Страница оригинала' : 'Извлечённый текст' }}
     </button>
+    <p v-if="pdfError && !showText" class="small">Страница оригинала недоступна. Ниже извлечённый текст.</p>
     <p v-if="loading && (!pdf || showText)" class="small" role="status">Открываем текст…</p>
     <template v-if="!loading && (!pdf || showText)">
       <p v-if="quote?.text && !parts.marked" class="small">Цитата из отчёта. Точное место в извлечённом тексте не найдено.</p>
       <blockquote v-if="quote?.text && !parts.marked"><mark>{{ quote.text }}</mark></blockquote>
-      <pre v-if="text" ref="viewer" tabindex="0" aria-label="Извлечённый текст документа">{{ parts.before }}<mark v-if="parts.marked">{{ parts.marked }}</mark>{{ parts.after }}</pre>
+      <div v-if="hasTables" class="extracted-doc">
+        <blockquote v-if="parts.marked"><mark>{{ parts.marked }}</mark></blockquote>
+        <template v-for="(block, n) in extractedBlocks" :key="n">
+          <table v-if="block.rows.length" class="extracted-table">
+            <tbody><tr v-for="(row, r) in block.rows" :key="r"><td v-for="(cell, c) in row" :key="c">{{ cell }}</td></tr></tbody>
+          </table>
+          <div v-else class="extracted-lines">{{ block.lines.join('\n') }}</div>
+        </template>
+      </div>
+      <pre v-else-if="text" ref="viewer" tabindex="0" aria-label="Извлечённый текст документа">{{ parts.before }}<mark v-if="parts.marked">{{ parts.marked }}</mark>{{ parts.after }}</pre>
       <p v-else class="small">Извлечённый текст недоступен. Можно открыть оригинал.</p>
     </template>
   </article>
@@ -112,4 +156,9 @@ pre { max-height: 48vh; overflow: auto; white-space: pre-wrap; overflow-wrap: an
 mark { background: #ffe083; color: #242424; }
 blockquote { margin: 8px 0; }
 .pdf-page { display: block; width: 100%; height: auto; margin-block: 8px; }
+.pdf-scroll, .extracted-doc { overflow: auto; max-height: 65vh; }
+.pdf-page.zoomed { width: 1100px; max-width: none; }
+.extracted-table { border-collapse: collapse; width: 100%; margin-block: 8px; }
+.extracted-table td { border: 1px solid var(--line); padding: 5px 8px; vertical-align: top; }
+.extracted-lines { white-space: pre-wrap; }
 </style>

@@ -22,11 +22,13 @@ ROLES: dict[str, str] = {
 _NAME_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "registry",
-        re.compile(r"(?<![а-яё])егрюл(?![а-яё])|выписк\w*.*реестр\w* юридических лиц", re.I),
+        re.compile(
+            r"(?<![а-яё])егрюл(?![а-яё])|выписк\w*.*реестр\w* юридических лиц|^ul-\d{13}-\d+", re.I
+        ),
     ),
     ("conditions", re.compile(r"основные условия закупки", re.I)),
     ("competition", re.compile(r"конкурентн\w+ лист", re.I)),
-    ("request", re.compile(r"запрос", re.I)),
+    ("request", re.compile(r"запрос|(?<![а-яё])зкп(?![а-яё])", re.I)),
     ("note", re.compile(r"сопроводит|записк", re.I)),
     ("nmc", re.compile(r"нмц|начальн\w+ \(?максимальн", re.I)),
     ("tz", re.compile(r"техническ\w+ задани|(^|[\s._\-])тз($|[\s._\-])", re.I)),

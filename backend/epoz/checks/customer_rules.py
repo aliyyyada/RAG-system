@@ -11,7 +11,7 @@ from typing import Any
 
 from app.core.flags import get_flag
 from epoz import loader, okpd2, okved2
-from epoz.checks.customer_llm import compare_delivery, review_goz_clause
+from epoz.checks.customer_llm import compare_delivery, compare_okpd2_name, review_goz_clause
 from epoz.checks.extract import DAYS_RE, payment_clauses
 from epoz.checks.pkg import FileData
 from epoz.checks.rules import CLARIFY, FAIL, INSUFFICIENT, NOT_REQUIRED, OK, WARN, Ctx, Res
@@ -157,7 +157,19 @@ def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
             flags=re.I,
         )[0]
         registry_text = re.sub(r"[ 	]*\|[ 	]*", " ", registry_text)
-        inns = {m.group(1) for m in INN_RE.finditer(registry_text)}
+        org_numbers: dict[str, set[str]] = defaultdict(set)
+        for label, length in (("ИНН", 10), ("КПП", 9)):
+            for match in re.finditer(
+                rf"\|\s*{label}\s+юридического лица\s*\|\s*(\d{{{length}}})\s*\|", source.text, re.I
+            ):
+                org_numbers[label].add(match[1])
+        org_numbers["ИНН"].update(
+            re.sub(r"\s+", "", match[1])
+            for match in re.finditer(
+                r"\bИНН[ \t]*((?:\d[ \t]*){10})(?![ \t]*\d)", source.text[:1400], re.I
+            )
+        )
+        inns = org_numbers["ИНН"] or {m.group(1) for m in INN_RE.finditer(registry_text)}
         name_matches = bool(_named_quotes(source, company))
         ogrn = ORG_FIELDS["ОГРН"].search(note_block)
         source_ogrns = {m.group(1) for m in ORG_FIELDS["ОГРН"].finditer(registry_text)}
@@ -172,7 +184,7 @@ def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
             continue
         for label, pattern in ORG_FIELDS.items():
             a = {norm_ws(m[1]) for m in pattern.finditer(note_block)}
-            b = {norm_ws(m[1]) for m in pattern.finditer(registry_text)}
+            b = org_numbers.get(label) or {norm_ws(m[1]) for m in pattern.finditer(registry_text)}
             if label == "Адрес" and not b:
                 b = {
                     norm_ws(m[1])
@@ -254,27 +266,42 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
             f"Найдено в «{file.name}»." if proof else "Заявленный документ не подтверждён.",
             _evidence(res, file, proof[0]) if file and proof else None,
         )
-    offer_numbers = {
-        re.sub(r"\s+", "", m[1]).casefold(): (file, header)
-        for file, _, _, header in _offer_records(ctx)
-        if (m := _match(r"№\s*([\w/-]+)", header))
-    }
+    invoices = defaultdict(list)
+    for file, section in _offer_sections(ctx):
+        for header in OFFER_HEADER.finditer(section):
+            number = _match(r"№\s*([\w/-]+)", header[0])
+            if number:
+                invoices[_invoice_key(number[1])].append((file, header[0]))
     for match in re.finditer(
         r"сч[её]т\s*(?:№\s*)?([\w/-]+)\s+от\s+(\d{2}\.\d{2}\.\d{4})", listing, re.I
     ):
         number, date = match.groups()
-        entry = offer_numbers.get(number.casefold())
+        candidates = invoices[_invoice_key(number)]
+        months = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+        day, month, year = date.split(".")
+        spelled = f"{int(day)} {months[int(month) - 1]} {year}" if 1 <= int(month) <= 12 else ""
+        entry = next(
+            (
+                (file, header)
+                for file, header in candidates
+                if date in header or (spelled and spelled in header.casefold())
+            ),
+            None,
+        )
         if entry:
             file, header = entry
-            months = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
-            day, month, year = date.split(".")
-            spelled = f"{int(day)} {months[int(month) - 1]} {year}" if 1 <= int(month) <= 12 else ""
-            same_date = date in header or bool(spelled and spelled in header.casefold())
             res.add(
                 f"Счёт №{number}",
-                OK if same_date else INSUFFICIENT,
-                f"Найден в «{file.name}». "
-                + ("Дата подтверждена." if same_date else f"Дата {date} не подтверждена."),
+                OK,
+                f"Номер и дата {date} подтверждены в «{file.name}».",
+                _evidence(res, file, header),
+            )
+        elif candidates:
+            file, header = candidates[0]
+            res.add(
+                f"Счёт №{number}",
+                INSUFFICIENT,
+                f"Номер найден в «{file.name}», дата {date} не подтверждена.",
                 _evidence(res, file, header),
             )
         else:
@@ -870,6 +897,8 @@ async def _check_goz_section(
             "В редакции ЕПоЗ этой проверки не найден текст раздела 19.2.",
         )
         return
+    res.values["publication_assumption"] = "Документ не публикуется"
+    res.add("Публикация", OK, "Для проверки принято, что документ не публикуется.")
     for label, paragraphs in body.items():
         _reference(res, loader.PARTS["main"], label, " ".join(paragraphs)[:600])
     if not contract or not contract.ok:
@@ -1203,7 +1232,11 @@ OFFER_HEADER = re.compile(
 )
 
 
-def _offer_records(ctx: Ctx):
+def _invoice_key(value: str) -> str:
+    return value.upper().translate(str.maketrans("АВЕКМНОРСТУХ", "ABEKMHOPCTYX"))
+
+
+def _offer_sections(ctx: Ctx):
     for file in ctx.files:
         if not file.ok or file.role not in {"kp", "note", "other"}:
             continue
@@ -1214,32 +1247,36 @@ def _offer_records(ctx: Ctx):
         for section in sections:
             if file.role == "note" and _match(r"^приложения\s*:", section):
                 continue
-            headers = list(OFFER_HEADER.finditer(section))
-            for index, header in enumerate(headers):
-                start = header.start() if index else 0
-                end = headers[index + 1].start() if index + 1 < len(headers) else len(section)
-                text = section[start:end]
-                supplier_area = re.split(
-                    r"(?i)\b(?:поку[пл]атель|заказчик|плательщик)\b", text, maxsplit=1
-                )[0]
-                inns = {m[1] for m in INN_RE.finditer(supplier_area)}
-                if not inns and file.scanned:
-                    for m in re.finditer(r"\bWHH\s+(\d{10})\s+КП[ПИ]\s+\d{9}\b", supplier_area):
-                        digits = list(map(int, m[1]))
-                        if (
-                            sum(
-                                a * b
-                                for a, b in zip(
-                                    digits[:9], (2, 4, 10, 3, 5, 9, 4, 6, 8), strict=True
-                                )
-                            )
-                            % 11
-                            % 10
-                            == digits[9]
-                        ):
-                            inns.add(m[1])
-                if len(inns) == 1:
-                    yield file, next(iter(inns)), text, header[0]
+            section = re.sub(r"(?i)\bИНН[ \t]*[_:№][ \t]*(?=\d)", "ИНН ", section)
+            yield file, section
+
+
+def _offer_records(ctx: Ctx):
+    for file, section in _offer_sections(ctx):
+        headers = list(OFFER_HEADER.finditer(section))
+        for index, header in enumerate(headers):
+            start = header.start() if index else 0
+            end = headers[index + 1].start() if index + 1 < len(headers) else len(section)
+            text = section[start:end]
+            supplier_area = re.split(
+                r"(?i)\b(?:поку[пл]атель|заказчик|плательщик)\b", text, maxsplit=1
+            )[0]
+            inns = {m[1] for m in INN_RE.finditer(supplier_area)}
+            if not inns and file.scanned:
+                for m in re.finditer(r"\bWHH\s+(\d{10})\s+КП[ПИ]\s+\d{9}\b", supplier_area):
+                    digits = list(map(int, m[1]))
+                    if (
+                        sum(
+                            a * b
+                            for a, b in zip(digits[:9], (2, 4, 10, 3, 5, 9, 4, 6, 8), strict=True)
+                        )
+                        % 11
+                        % 10
+                        == digits[9]
+                    ):
+                        inns.add(m[1])
+            if len(inns) == 1:
+                yield file, next(iter(inns)), text, header[0]
 
 
 def _threshold(
@@ -1667,6 +1704,25 @@ def _winner_comparison(
     )
 
 
+def _delivery_price(text: str) -> tuple[str, str] | None:
+    values = {}
+    for value, pattern in (
+        (
+            "включена",
+            r"доставк\w*\s+включен[аоы]\s+в\s+(?:цену|стоимость)|"
+            r"(?:цен[аы]|стоимость)\b[^.!?]{0,80}?(?<!не )включа\w+[^.!?]{0,160}?(?:доставк|транспортиров)\w*",
+        ),
+        (
+            "отдельно",
+            r"доставк\w*\s+(?:оплачивается отдельно|не включен[аоы]\s+в\s+(?:цену|стоимость))",
+        ),
+    ):
+        match = _match(pattern, norm_ws(text))
+        if match:
+            values[value] = match[0]
+    return next(iter(values.items())) if len(values) == 1 else None
+
+
 def _compare_winner_terms(
     res: Res,
     offer: FileData,
@@ -1681,7 +1737,7 @@ def _compare_winner_terms(
                 "Размер аванса",
                 r"(?<!\d)(\d{1,3})\s*%\s*(?:предоплат\w*|предварительн\w+\s+оплат\w*)",
             ),
-            ("Срок и событие для оплаты", None),
+            ("Срок оплаты", None),
         )
     elif code == "5.2":
         fields = (
@@ -1707,15 +1763,12 @@ def _compare_winner_terms(
             ),
         )
     for label, pattern in fields:
-        if pattern:
+        if label == "Включение доставки в цену":
+            left, right = (_delivery_price(source) for source in (text, contract.text))
+        elif pattern:
             values = []
             for source in (text, contract.text):
                 matches = {_key(m[1]): m[0] for m in re.finditer(pattern, source, re.I)}
-                if label == "Включение доставки в цену":
-                    matches = {
-                        "включена" if key.startswith("включена") else "отдельно": quote
-                        for key, quote in matches.items()
-                    }
                 values.append(next(iter(matches.items())) if len(matches) == 1 else None)
             left, right = values
         else:
@@ -1728,7 +1781,12 @@ def _compare_winner_terms(
             missing = (
                 "КП и договоре" if not left and not right else "КП" if not left else "договоре"
             )
-            res.add(label, INSUFFICIENT, f"Однозначное условие не найдено в {missing}.")
+            known = f" КП: {left[1]}." if left else f" Договор: {right[1]}." if right else ""
+            res.add(
+                label,
+                INSUFFICIENT,
+                f"Для сравнения КП с договором условие не подтверждено в {missing}.{known}",
+            )
         elif left[0] == right[0]:
             res.add(label, OK, f"КП: {left[1]}. Договор: {right[1]}.")
         else:
@@ -1839,9 +1897,11 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                     _evidence(res, competition, known)
         else:
             res.add("ОКПД2", INSUFFICIENT, "Код из основных условий не извлечён.")
+        known_codes = {}
         for code_value in sorted(codes):
             record = await okpd2.get_code(ctx.session, code_value)
             if record:
+                known_codes[code_value] = record.name
                 res.add("Код в справочнике ОКПД2", OK, f"{code_value} — {record.name}")
             else:
                 res.add(
@@ -1862,6 +1922,22 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                     _evidence(res, conditions, subject[1]) if conditions else None,
                 )
             else:
+                if len(codes) == 1 and len(known_codes) == 1:
+                    known, official_name = next(iter(known_codes.items()))
+                    semantic = await compare_okpd2_name(
+                        ctx.settings, res, query, known, official_name
+                    )
+                    if semantic and semantic[0] != "insufficient":
+                        res.add(
+                            "Номенклатура по справочнику",
+                            OK if semantic[0] == "match" else WARN,
+                            f"ОКПД2 {known} — {official_name}. {semantic[1]}",
+                            _evidence(res, conditions, subject[1]) if conditions else None,
+                        )
+                        return res.finish(
+                            "Проверенные поля соответствуют требованию.",
+                            "Проверьте соответствие предмета закупки коду ОКПД2.",
+                        )
                 detail = "; ".join(f"{row.code} — {row.name}" for row, _ in candidates)
                 res.add(
                     "Номенклатура по справочнику",
@@ -1907,23 +1983,21 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         await _check_goz_section(ctx, res, note, contract)
     elif code == "5.2":
         price = _field(conditions, r"порядок формирования цены")
-        if conditions and price and _match(r"включа\w+.{0,150}(?:доставк|транспортиров)", price[1]):
+        source_price = _delivery_price(price[1]) if price else None
+        if conditions and source_price:
             res.add(
                 "ТЗР в основных условиях",
                 OK,
-                "Доставка включена в цену.",
-                _evidence(res, conditions, price[1]),
+                f"Основные условия: {source_price[1]}.",
+                _evidence(res, conditions, source_price[1]),
             )
-        contract_included = contract and _match(
-            r"(?:цена|стоимость).{0,180}включа\w+.{0,100}(?:доставк|транспортиров)",
-            norm_ws(contract.text),
-        )
-        if contract and contract_included:
+        contract_price = _delivery_price(contract.text) if contract else None
+        if contract and contract_price:
             res.add(
                 "ТЗР в договоре",
                 OK,
-                "Доставка включена в цену договора.",
-                _evidence(res, contract, contract_included[0]),
+                f"Договор: {contract_price[1]}.",
+                _evidence(res, contract, contract_price[1]),
             )
         selected = _winning_offer(ctx, res, contract, note)
         if selected and contract:
@@ -1988,7 +2062,23 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         _threshold(ctx, res, note, competition, code)
     elif code in {"6.1", "6.2"}:
         pattern = r"(?:прошу|просим)[^\n]{0,150}(?:направить|предоставить)[^\n]{0,50}(?:коммерческое|ценовое) предложение"
-        request = ctx.first_ok("request") or _find(ctx, pattern)
+        request = next(
+            (
+                f
+                for f in ctx.files
+                if f.ok
+                and (
+                    f.role == "request"
+                    or f.role_detected == "request"
+                    or _match(
+                        r"^\s*(?:запрос\s+(?:КП|цен|коммерческих предложений)|ЗКП)(?=\s|№|$)",
+                        f.text[:1500],
+                    )
+                    or _match(pattern, f.text)
+                )
+            ),
+            None,
+        )
         if request is None:
             unreadable = any(f.role == "request" and not f.ok for f in ctx.files)
             res.add(

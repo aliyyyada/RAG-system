@@ -26,3 +26,18 @@ async def test_okved2_import_is_separate_and_invalid_upload_preserves_catalog(cl
         await client.post(f"{url}/import", headers=headers, files=upload("01.11.11.111"))
     ).status_code == 422
     assert (await client.get(url, headers=headers)).json() == response.json()
+
+
+def test_layout_with_preamble_and_lettered_sections(tmp_path) -> None:
+    from epoz.okved2 import read_xlsx
+
+    path = tmp_path / "catalog.xlsx"
+    book = Workbook()
+    book.active.append(["Общероссийский классификатор"])
+    book.active.append(["Редакция"])
+    book.active.append(["№", "Код ОКВЭД", "Название"])
+    book.active.append([1, "A", "Сельское хозяйство"])
+    book.active.append([2, "01.11", "Выращивание зерновых"])
+    book.save(path)
+
+    assert read_xlsx(path) == {"A": "Сельское хозяйство", "01.11": "Выращивание зерновых"}
