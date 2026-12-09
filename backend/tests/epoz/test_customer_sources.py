@@ -269,6 +269,44 @@ def test_grouped_invoices_keep_supplier_identity_per_page() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("scan_row", "quantity"),
+    [
+        ("1 Деталь 432 1-9876 ГОСТ 2345-67 4 | wt 11.00 44,00", "ok"),
+        ("1 Деталь 4321-9876 ГОСТ 2345-67 шт 4 11,00 44,00", "ok"),
+        ("1[Дeталь 4321-9876 ГОСТ 2345-67 8 | wt 11.00 44,00", "insufficient"),
+    ],
+)
+def test_offer_article_is_linked_independently_of_ocr_quantity(
+    scan_row: str, quantity: str
+) -> None:
+    from epoz.checks.customer_rules import _compare_offer_items
+
+    spec = document(
+        1,
+        "| № | Наименование | Ед. изм. | Кол-во | Цена за ед. |\n"
+        "|---|---|---|---|---|\n"
+        "| 1 | Деталь 4321-9876 ГОСТ 2345-67 | шт | 4 | 11,00 |",
+        "contract",
+    )
+    offer = document(
+        2,
+        "Счет на оплату №26 от 05.10.2026\nПоставщик ИНН 5401971560\n"
+        f"Товары (работы, услуги) Количество Цена Сумма {scan_row} Итого: 44,00",
+        "kp",
+    )
+    offer.ocr_pages = 1
+    ctx = SimpleNamespace(files=[offer])
+    article, volume = Res(), Res()
+
+    _compare_offer_items(ctx, article, spec, "6.6")
+    _compare_offer_items(ctx, volume, spec, "6.8")
+
+    assert article.finish("").status == "ok"
+    assert volume.finish("").status == quantity
+    assert {q["file_id"] for q in article.quotes} == {1, 2}
+
+
 def test_grouped_invoices_reconcile_with_tax_inclusive_supplier_columns() -> None:
     from epoz.checks.customer_rules import _compare_ledger
 

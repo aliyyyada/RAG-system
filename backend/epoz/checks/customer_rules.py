@@ -1133,22 +1133,6 @@ UNAVAILABLE = {
         CLARIFY,
         "Предоставленное Приложение №14 ЕПоЗ регулирует сроки оплаты. Нужно уточнить источник требований к содержанию запроса КП.",
     ),
-    "6.3": (
-        INSUFFICIENT,
-        "Нужна разбивка приложений по запросам, ответам, счетам и поставщикам, включая даты и реквизиты.",
-    ),
-    "6.6": (
-        INSUFFICIENT,
-        "Нужно выделить номенклатуру, модели и артикулы каждого отдельного предложения.",
-    ),
-    "6.7": (
-        INSUFFICIENT,
-        "Нужны сопоставимые технические параметры по каждой позиции и каждому КП.",
-    ),
-    "6.8": (
-        INSUFFICIENT,
-        "Нужны количества по отдельным КП и объяснение учёта различий в расчёте.",
-    ),
     "7.5": (
         INSUFFICIENT,
         "Нужно подтвердить цепочку между потребностью, каждым КП, расчётом и выбранным поставщиком.",
@@ -1395,6 +1379,53 @@ def _offer_seller(text: str) -> str:
     return re.split(r"(?i)\b(?:поку[пл]атель|заказчик|плательщик)\b", text, maxsplit=1)[0]
 
 
+def _check_offer_replies(ctx: Ctx, res: Res, note: FileData | None) -> None:
+    records = list(_offer_records(ctx))
+    if not records:
+        res.add("Ответы поставщиков", INSUFFICIENT, "Читаемые ответы или счета не найдены.")
+        return
+    for file, inn, _, header in records:
+        date = _match(r"\bот\s*(\d{1,2}\.\d{1,2}\.\d{4}|\d{1,2}\s+[а-яё]+\s+\d{4})\b", header)
+        document_number = _match(r"(?:№|N[°o])\s*([\w/-]+)", header)
+        number = document_number[1] if document_number else "не прочитан"
+        res.add(
+            "Реквизиты предложения",
+            OK if date and document_number else INSUFFICIENT,
+            f"ИНН {inn}, номер {number}, дата {date[1] if date else 'не прочитана'}.",
+            _evidence(res, file, header),
+        )
+    request = _find_request(ctx, note)
+    if not request:
+        res.add(
+            "Ответы на запрос",
+            INSUFFICIENT,
+            "Счета поставщиков найдены. Для сверки ответов с запросом и проверки УИД нужен текст запроса.",
+        )
+        return
+    request_file, excerpt = request
+    uid = _match(
+        r"\bУИД\s*[:№]?\s*([a-zа-яё0-9][a-zа-яё0-9/-]*\d[a-zа-яё0-9/-]*)", request_file.text
+    )
+    if not uid:
+        res.add(
+            "УИД запроса",
+            INSUFFICIENT,
+            "В тексте запроса не прочитан обязательный УИД.",
+            _evidence(res, request_file, excerpt) if excerpt else None,
+        )
+        return
+    _evidence(res, request_file, uid[0])
+    for file, inn, text, header in records:
+        matches = _match(rf"\bУИД\s*[:№]?\s*{re.escape(uid[1])}(?![\w/-])", text)
+        res.add(
+            "Связь ответа с запросом",
+            OK if matches else INSUFFICIENT,
+            f"ИНН {inn}. "
+            + (f"УИД {uid[1]} совпадает." if matches else "УИД запроса в ответе не подтверждён."),
+            _evidence(res, file, matches[0] if matches else header),
+        )
+
+
 def _threshold(
     ctx: Ctx, res: Res, note: FileData | None, competition: FileData | None, code: str
 ) -> None:
@@ -1458,12 +1489,6 @@ def _threshold(
         OK if count >= 3 else INSUFFICIENT,
         f"Найдено отдельных КП от разных поставщиков: {count}. Для метода по п. 5.2(2) нужно не менее трёх.",
     )
-    if code == "1.4":
-        res.add(
-            "Сопоставимость предложений",
-            INSUFFICIENT,
-            "Нужно подтвердить сопоставимость предмета, объёмов и условий в КП.",
-        )
 
 
 LEDGER_ORG = r'(?:ООО|АО|ПАО|ИП)\s*(?:[а-яё]{1,12}\s+){0,3}["«“]([^"»”]+)["»”]'
@@ -1503,43 +1528,6 @@ def _named_quotes(file: FileData, company: str) -> str | None:
             if _org_key(name.group(1)) == key
         ),
         None,
-    )
-
-
-def _compare_offer_subject(ctx: Ctx, res: Res, conditions: FileData | None) -> None:
-    subject = _field(conditions, CONDITION_FIELDS["Предмет"])
-    offers = [f for f in ctx.role("kp") if f.ok]
-    if not conditions or not subject or not offers:
-        res.add(
-            "Предмет запроса и КП",
-            INSUFFICIENT,
-            "Не извлечены предмет или доступный текст предложений.",
-        )
-        return
-    _evidence(res, conditions, subject[0])
-    words = re.findall(r"[а-яёa-z0-9-]{4,}", subject[1].casefold())
-    keys = [w[:4] for w in words if w not in {"поставка", "закупка", "приобретение"}]
-    for offer in offers:
-        same = next(
-            (
-                line
-                for line in offer.text.splitlines()
-                if keys and all(k in line.casefold() for k in keys)
-            ),
-            None,
-        )
-        if same:
-            res.add("Упоминание предмета в приложении", OK, subject[1], _evidence(res, offer, same))
-        else:
-            res.add(
-                "Документ с предложениями",
-                INSUFFICIENT,
-                f"Не установлена связь предмета «{subject[1]}» с отдельной позицией файла «{offer.name}».",
-            )
-    res.add(
-        "Объём и требования по каждому КП",
-        INSUFFICIENT,
-        "Нужна разбивка файла на отдельные КП и сопоставление их позиций, технических требований и условий поставки.",
     )
 
 
@@ -1715,6 +1703,183 @@ def _item_index(file: FileData) -> dict[str, list[tuple[list[str], str, str, str
         if name and parse_ru_number(quantity) is not None:
             result.setdefault(sq(name).casefold(), []).append((row, unit, quantity, price))
     return result
+
+
+ARTICLE_RE = re.compile(
+    r"(?<!\d)(\d{4}|\d[ \t]+\d{3}|\d{2}[ \t]+\d{2}|\d{3}[ \t]+\d)"
+    r"[ \t]*[-–—][ \t]*(\d{4})(?!\d)"
+)
+
+
+def _article_numbers(text: str) -> set[str]:
+    return {f"{''.join(first.split())}-{last}" for first, last in ARTICLE_RE.findall(text)}
+
+
+def _offer_item_rows(text: str) -> list[str]:
+    # OCR может склеить шапку и первую позицию. Берём позиции внутри таблицы цен.
+    table = re.findall(
+        r"(?is)(?:товары\b|наименование\b)[^\n]{0,100}?\bцен[аы]\b[^\n]{0,30}?\bсумма\b"
+        r"(.+?)(?:\bитого\s*:|\bстоимость заказа\s*:|\bвсего к оплате\s*:)",
+        text,
+    )
+    if len(table) != 1:
+        return []
+    return [
+        line.strip()
+        for line in table[0].splitlines()
+        if re.match(r"^\s*(?:\|\s*)?\d{1,3}(?:[.)|\[]|[ \t])+\s*[а-яёa-z]", line, re.I)
+    ]
+
+
+def _offer_quantity(row: str, expected_unit: str) -> tuple[Decimal, str] | None:
+    for pattern in (
+        r"\b(?P<qty>\d+)\s+[|\[]?\s*(?P<unit>шт|кг|г|wt|wт|шt)",
+        r"\b(?P<unit>шт|кг|г)\s+(?P<qty>\d+)",
+    ):
+        for match in re.finditer(
+            pattern + r"\s+(?P<price>\d+[.,]\d{2})\s+(?P<total>\d[\d \u00a0]*[.,]\d{2})(?!\d)",
+            row,
+            re.I,
+        ):
+            unit = match["unit"]
+            if unit.casefold() in {"wt", "wт", "шt"}:
+                if _quantity("1", expected_unit) != _quantity("1", "шт"):
+                    continue
+                unit = "шт"
+            price, total = parse_ru_number(match["price"]), parse_ru_number(match["total"])
+            if price is not None and total is not None and int(match["qty"]) * price == total:
+                return _quantity(match["qty"], unit)
+    return None
+
+
+def _compare_offer_items(ctx: Ctx, res: Res, contract: FileData | None, code: str) -> None:
+    records = list(_offer_records(ctx))
+    expected = [
+        (row, unit, quantity)
+        for entries in (_item_index(contract) if contract else {}).values()
+        for row, unit, quantity, _ in entries
+    ]
+    if not contract or not expected or not records:
+        res.add("Позиции КП", INSUFFICIENT, "Нужны читаемая спецификация и отдельные предложения.")
+        return
+    expected_articles = [_article_numbers(" ".join(row)) for row, _, _ in expected]
+    for file, inn, text, header in records:
+        rows = _offer_item_rows(text)
+        structured = [
+            (row, unit, quantity)
+            for entries in _item_index(replace(file, tables=md_tables(text))).values()
+            for row, unit, quantity, _ in entries
+        ]
+        used = set()
+        reference = re.split(r"\s+покупатель\b", header, maxsplit=1, flags=re.I)[0].strip()
+        for (row, unit, quantity), numbers in zip(expected, expected_articles, strict=True):
+            position = " ".join(row)
+            matches = [
+                line for line in rows if len(numbers) == 1 and _article_numbers(line) == numbers
+            ]
+            table_rows = [
+                (parts, offered_unit, count)
+                for parts, offered_unit, count in structured
+                if len(numbers) == 1 and _article_numbers(" ".join(parts)) == numbers
+            ]
+            _row_evidence(res, contract, row)
+            if expected_articles.count(numbers) != 1 or (
+                len(table_rows) != 1 if structured else len(matches) != 1
+            ):
+                res.add(
+                    "Позиция в КП",
+                    INSUFFICIENT,
+                    f"{reference}, ИНН {inn}. Строка для артикула {', '.join(sorted(numbers)) or 'из спецификации'} не определена однозначно.",
+                    _evidence(res, file, header),
+                )
+                continue
+            line = " ".join(table_rows[0][0]) if len(table_rows) == 1 else matches[0]
+            proof = (
+                _row_evidence(res, file, table_rows[0][0])
+                if len(table_rows) == 1
+                else _evidence(res, file, line)
+            )
+            if matches:
+                used.update(matches)
+            if code in {"6.6", "7.2"}:
+                res.add(
+                    "Артикул в КП",
+                    OK,
+                    f"{reference}, ИНН {inn}. В строке КП артикул {', '.join(sorted(numbers))} совпадает со спецификацией.",
+                    proof,
+                )
+            if code in {"6.7", "7.2"}:
+                _compare_offer_standard(res, contract, file, reference, position, line, proof)
+            if code in {"6.8", "7.2"}:
+                actual = (
+                    _quantity(table_rows[0][2], table_rows[0][1])
+                    if len(table_rows) == 1
+                    else _offer_quantity(line, unit)
+                )
+                requested = _quantity(quantity, unit)
+                same = actual and requested and actual == requested
+                res.add(
+                    "Объём в КП",
+                    OK if same else INSUFFICIENT,
+                    f"{reference}, ИНН {inn}. "
+                    + (
+                        f"Объём совпадает со спецификацией: {quantity} {unit}."
+                        if same
+                        else "Количество или единица измерения не подтверждены."
+                        if not actual
+                        else f"В КП {actual[0]} {actual[1]}, в спецификации {quantity} {unit}. "
+                        "Нужно проверить, как разница учтена при сравнении цен."
+                    ),
+                    proof,
+                )
+        declared_rows = _match(r"всего наименований\s*[:–—]?\s*(\d+)\b", text)
+        extracted_count = len(structured) if structured else len(rows)
+        if (
+            extracted_count != len(expected)
+            or (declared_rows and int(declared_rows[1]) != extracted_count)
+            or (not structured and len(used) != len(rows))
+        ):
+            res.add(
+                "Состав КП",
+                INSUFFICIENT,
+                f"{reference}, ИНН {inn}. Полный состав КП по строкам пока не подтверждён.",
+                _evidence(res, file, header),
+            )
+    if code in {"6.7", "7.2"}:
+        res.add(
+            "Остальные требования",
+            INSUFFICIENT,
+            "Нужно сверить характеристики и условия поставки, которые прямо не следуют из артикула или ГОСТ.",
+        )
+
+
+def _compare_offer_standard(
+    res: Res,
+    contract: FileData,
+    offer: FileData,
+    reference: str,
+    required: str,
+    actual: str,
+    proof: dict[str, Any],
+) -> None:
+    pattern = r"(?i)\bГОСТ\s*(\d{3,5})\s*[-–—]\s*(\d{2,4})\b"
+    expected, observed = (set(re.findall(pattern, value)) for value in (required, actual))
+    if len(expected) == len(observed) == 1:
+        same = expected == observed
+        res.add(
+            "ГОСТ в КП",
+            OK if same else INSUFFICIENT if offer.scanned or contract.scanned else FAIL,
+            f"{reference}. КП: ГОСТ {'-'.join(next(iter(observed)))}. "
+            f"Спецификация: ГОСТ {'-'.join(next(iter(expected)))}.",
+            proof,
+        )
+    elif expected:
+        res.add(
+            "ГОСТ в КП",
+            INSUFFICIENT,
+            f"{reference}. Обозначение ГОСТ в строке КП не прочитано.",
+            proof,
+        )
 
 
 def _winner_positions(res: Res, offer: FileData, text: str, contract: FileData) -> None:
@@ -2277,7 +2442,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         if code in {"5.1", "5.3", "5.5"}:
             selected = _winning_offer(ctx, res, contract, note)
             if selected and contract:
-                agreed_payment = code == "5.1" and any(
+                agreed_payment = code in {"5.1", "5.5"} and any(
                     item["label"] == "Оплата" and item["status"] == OK for item in res.items
                 )
                 _compare_winner_terms(res, *selected, contract, code, agreed_payment=agreed_payment)
@@ -2293,6 +2458,8 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         _winner_comparison(ctx, res, contract, note)
     elif code in {"1.4", "6.4", "6.5"}:
         _threshold(ctx, res, note, competition, code)
+        if code == "1.4":
+            _compare_offer_items(ctx, res, contract, "7.2")
     elif code in {"6.1", "6.2"}:
         found = _find_request(ctx, note)
         if found is None:
@@ -2324,6 +2491,8 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                     INSUFFICIENT,
                     "Не установлен код ОКПД2 или применимый предел оплаты из Приложения №14.",
                 )
+    elif code == "6.3":
+        _check_offer_replies(ctx, res, note)
     elif code == "7.5":
         subject = _field(conditions, CONDITION_FIELDS["Предмет"])
         quantity = _field(conditions, CONDITION_FIELDS["Объём"])
@@ -2340,8 +2509,10 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         )
     elif code == "6.9":
         _arithmetic(res, competition)
-    elif code == "7.2":
-        _compare_offer_subject(ctx, res, conditions)
+    elif code in {"6.6", "6.7", "6.8", "7.2"}:
+        if code == "7.2":
+            _compare_subject(res, conditions, contract)
+        _compare_offer_items(ctx, res, contract, code)
     elif code == "7.3":
         _competition_result(ctx, res, note, competition)
         if competition:
