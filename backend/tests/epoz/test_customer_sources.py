@@ -340,3 +340,74 @@ def test_winner_terms_distinguish_dispatch_trigger() -> None:
     assert res.items[0]["status"] == "fail"
     assert "получения предоплаты" in res.items[0]["note"]
     assert "подписания договора" in res.items[0]["note"]
+
+
+def test_winner_positions_accepts_ocr_unit_only_with_matching_arithmetic() -> None:
+    from epoz.checks.customer_rules import _winner_positions
+
+    contract = document(
+        2,
+        "| Наименование продукции | Ед. изм. | Кол-во | Цена за ед. |\n"
+        "|---|---|---|---|\n| Ключ 7811-0043 ГОСТ 2839-80 | шт | 206 | 952,60 |",
+        "contract",
+    )
+    text = (
+        "Товары (работы, услуги) Кол-во Ед. Цена Сумма\n"
+        "1 Ключ 7811-0043 ГОСТ 2839-80 206 | wt 952.60 196 235,60"
+    )
+    offer = document(1, text, "kp")
+    offer.ocr_pages = 1
+    res = Res()
+
+    _winner_positions(res, offer, text, contract)
+
+    assert {item["label"]: item["status"] for item in res.items} == {
+        "Количество связанной позиции": "ok",
+        "Цена за единицу связанной позиции": "ok",
+        "ГОСТ связанной позиции": "ok",
+    }
+    res = Res()
+    _winner_positions(res, offer, text.replace("196 235,60", "196 236,60"), contract)
+    assert res.items[0]["label"] == "Связанные позиции"
+
+
+def test_competition_totals_recovered_from_pdf_text_footer() -> None:
+    from epoz.checks.customer_rules import _arithmetic
+
+    sheet = document(
+        1,
+        "| № | Кол-во | Цена предложения | НМЦ (руб.) | Общая стоимость |\n"
+        "|---|---|---|---|---|\n| | | Посредник (Цена с НДС) | | |\n"
+        "| 1 | 206 | 952,60 | 952,60 | 196 235,60 |\n\n"
+        "Итого: 196 235,60 196 235,60 Условия оплаты:",
+        "competition",
+    )
+    res = Res()
+
+    _arithmetic(res, sheet)
+
+    assert (
+        next(item for item in res.items if item["label"] == "Сумма строк конкурентного листа")[
+            "status"
+        ]
+        == "ok"
+    )
+
+
+def test_winner_positions_marks_conflicting_readable_standards_as_failure() -> None:
+    from epoz.checks.customer_rules import _winner_positions
+
+    header = "| Наименование продукции | Ед. изм. | Кол-во | Цена за ед. |\n|---|---|---|---|\n"
+    offer = document(1, header + "| Ключ 7811-0043 ГОСТ 2839-80 | шт | 206 | 952,60 |", "kp")
+    contract = document(
+        2, header + "| Ключ 7811-0043 ГОСТ 2839-89 | шт | 206 | 952,60 |", "contract"
+    )
+    res = Res()
+
+    _winner_positions(res, offer, offer.text, contract)
+
+    assert res.finish("").status == "fail"
+    assert (
+        next(item for item in res.items if item["label"] == "ГОСТ связанной позиции")["status"]
+        == "fail"
+    )

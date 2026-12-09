@@ -114,6 +114,16 @@ ORG_FIELDS = {
 }
 
 
+def _registry_address_key(value: str) -> tuple[str, ...]:
+    aliases = {"обл": "область", "зд": "дом", "д": "дом", "оф": "офис", "ул": "улица", "г": "город"}
+    parts = [aliases.get(part, part) for part in re.findall(r"[а-яё\d]+", value.casefold())]
+    house = [parts[i + 1] for i, part in enumerate(parts[:-1]) if part == "дом"]
+    office = [parts[i + 1] for i, part in enumerate(parts[:-1]) if part == "офис"]
+    if len(parts) < 8 or not re.fullmatch(r"\d{6}", parts[0]) or len(house) != 1 or len(office) > 1:
+        return ()
+    return (parts[0], house[0], *office, *sorted(parts[1:]))
+
+
 def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
     sources = [f for f in ctx.files if f.ok and f.id != note.id and _match(REGISTRY, f.text[:4000])]
     unresolved = [file for file in ctx.files if file.role == "registry" and file not in sources]
@@ -185,6 +195,15 @@ def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
         for label, pattern in ORG_FIELDS.items():
             a = {norm_ws(m[1]) for m in pattern.finditer(note_block)}
             b = org_numbers.get(label) or {norm_ws(m[1]) for m in pattern.finditer(registry_text)}
+            if label == "Адрес":
+                explicit = set(
+                    re.findall(
+                        r"(?im)^\|\s*\d+\s*\|\s*адрес юридического лица\s*\|\s*([^|\r\n]+)\|",
+                        source.text,
+                    )
+                )
+                if explicit:
+                    b = {norm_ws(value) for value in explicit}
             if label == "Адрес" and not b:
                 b = {
                     norm_ws(m[1])
@@ -205,6 +224,9 @@ def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
             _evidence(res, note, left)
             quote = _evidence(res, source, right)
             same = sq(left) == sq(right)
+            if label == "Адрес" and not same:
+                left_address = _registry_address_key(left)
+                same = bool(left_address and left_address == _registry_address_key(right))
             status = (
                 OK
                 if same
@@ -935,6 +957,49 @@ async def _check_goz_section(
                 res.add(f"ЕПоЗ {label}", INSUFFICIENT, "Время автоматической сверки истекло.")
 
 
+def _arithmetic_footer(competition: FileData, row_count: int) -> tuple[list[str], Decimal] | None:
+    footer = _match(r"^итого\s*:\s*([^\n]+)", competition.text)
+    if not footer:
+        return None
+    values = re.findall(r"(?<!\d)\d[\d \u00a0]*[.,]\d{2}(?!\d)", footer[1].split("Условия")[0])
+    if len(values) < 2:
+        return None
+    for table in competition.tables:
+        suppliers = []
+        columns = ()
+        for row in table[:5]:
+            if not columns or -1 in columns:
+                columns = tuple(
+                    next((i for i, cell in enumerate(row) if _match(pattern, sq(cell))), -1)
+                    for pattern in (r"кол-?во|количеств", r"^общаястоимость")
+                )
+            if not suppliers:
+                suppliers = [i for i, cell in enumerate(row) if _match(r"^посредник.*цена", cell)]
+            if -1 not in columns and suppliers:
+                break
+        if not suppliers or -1 in columns or len(values) != len(suppliers) + 1:
+            continue
+        quantity_col, total_col = columns
+        if any(col >= total_col for col in suppliers):
+            continue
+        rows = [row for row in table if _ordinal(row) is not None and len(row) > total_col]
+        if len(rows) != row_count:
+            continue
+        sums = []
+        for col in suppliers:
+            numbers = [
+                (parse_ru_number(row[quantity_col]), parse_ru_number(row[col])) for row in rows
+            ]
+            if any(qty is None or price is None for qty, price in numbers):
+                break
+            sums.append(sum(qty * price for qty, price in numbers))
+        if sums == [parse_ru_number(v) for v in values[:-1]]:
+            total = parse_ru_number(values[-1])
+            if total is not None:
+                return [footer[0]], total
+    return None
+
+
 def _arithmetic(res: Res, competition: FileData | None) -> None:
     columns = (r"кол-?во|количеств", r"^нмц\(", r"^общаястоимость")
     rows = 0
@@ -968,6 +1033,10 @@ def _arithmetic(res: Res, competition: FileData | None) -> None:
             f"{qty} × {price} = {expected}; в листе {total}; расхождение {diff}.",
             _row_evidence(res, competition, row),
         )
+    if competition and not totals and rows:
+        footer = _arithmetic_footer(competition, rows)
+        if footer:
+            totals.append(footer)
     if (
         competition
         and len(totals) == 1
@@ -985,7 +1054,9 @@ def _arithmetic(res: Res, competition: FileData | None) -> None:
             "Сумма строк конкурентного листа",
             status,
             f"Сумма стоимостей {rows} строк: {calculated}; указанный итог: {stated}; разница: {stated - calculated}. При расхождении проверьте учёт доставки и иных начислений.",
-            _row_evidence(res, competition, row),
+            _evidence(res, competition, row[0])
+            if len(row) == 1
+            else _row_evidence(res, competition, row),
         )
     else:
         res.add(
@@ -1562,11 +1633,15 @@ def _winner_positions(res: Res, offer: FileData, text: str, contract: FileData) 
         ):
             code = r"\s*[-–—]\s*".join(map(re.escape, article.split("-")))
             for match in re.finditer(
-                rf"(?<!\d){code}(?!\d)[^\n]{{0,150}}?\s+(\d+)\s+[\[|]?\s*(шт|кг|г)\s+(\d+[.,]\d{{2}})\s+(\d[\d ]*[.,]\d{{2}})",
+                rf"(?<!\d){code}(?!\d)[^\n]{{0,150}}?\s+(\d+)\s+[\[|]?\s*(шт|кг|г|wt|wт|шt)\s+(\d+[.,]\d{{2}})\s+(\d[\d ]*[.,]\d{{2}})",
                 text,
                 re.I,
             ):
                 quantity, unit, price, total = match.groups()
+                if unit.casefold() in {"wt", "wт", "шt"}:
+                    if _quantity("1", items[0][1]) != _quantity("1", "шт"):
+                        continue
+                    unit = "шт"
                 price_value, total_value = parse_ru_number(price), parse_ru_number(total)
                 if (
                     price_value is not None
@@ -1592,6 +1667,24 @@ def _winner_positions(res: Res, offer: FileData, text: str, contract: FileData) 
             f"КП: {qty} {unit}. Договор: {contract_qty} {contract_unit}. Для отличающихся объёмов нужно проверить согласованное изменение.",
             proof,
         )
+        offer_standards = set(
+            re.findall(r"(?i)\bГОСТ\s*(\d{3,5})\s*[-–—]\s*(\d{2,4})\b", " ".join(first))
+        )
+        contract_standards = set(
+            re.findall(r"(?i)\bГОСТ\s*(\d{3,5})\s*[-–—]\s*(\d{2,4})\b", " ".join(second))
+        )
+        if len(offer_standards) == len(contract_standards) == 1:
+            same = offer_standards == contract_standards
+            res.add(
+                "ГОСТ связанной позиции",
+                OK if same else WARN if offer.scanned or contract.scanned else FAIL,
+                "КП: ГОСТ "
+                + "-".join(next(iter(offer_standards)))
+                + ". Договор: ГОСТ "
+                + "-".join(next(iter(contract_standards)))
+                + ".",
+                proof,
+            )
         if _quantity("1", unit) == _quantity("1", contract_unit):
             p1, p2 = parse_ru_number(price), parse_ru_number(contract_price)
             if p1 is not None and p2 is not None:
