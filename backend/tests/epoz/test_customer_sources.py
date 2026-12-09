@@ -383,6 +383,68 @@ def test_full_advance_quote_can_leave_the_payment_deadline_to_agreed_conditions(
 
 
 @pytest.mark.parametrize(
+    ("content", "parsed", "expected"),
+    [
+        ("Справка: регистрационный номер 508.08 (26017) – 26.", True, "ok"),
+        ("В справке указан номер 508.08(26017)-260.", True, "fail"),
+        ("", False, "insufficient"),
+    ],
+)
+async def test_declared_soz_searches_package_by_exact_number(content, parsed, expected) -> None:
+    from epoz.checks.customer_rules import evaluate
+
+    note = document(1, "Пояснительная записка\nПриложения:\nСоЗ №508.08(26017)-26")
+    other = document(2, content)
+    if not parsed:
+        other.parse_status = "error"
+    ctx = SimpleNamespace(files=[note, other], role=lambda _: [], run=SimpleNamespace(params={}))
+
+    result = await evaluate(ctx, "1.1")
+
+    item = next(i for i in result.items if i["label"] == "СоЗ №508.08(26017)-26")
+    assert item["status"] == expected
+    assert item["quote"]["file_id"] == (2 if expected == "ok" else 1)
+
+
+@pytest.mark.parametrize("same_payer", [True, False])
+async def test_order_of_delivery_uses_confirmed_terms(same_payer: bool) -> None:
+    from epoz.checks.customer_rules import _check_delivery_conditions, _compare_winner_terms
+
+    address = "454007, г. Челябинск, пр. Ленина, д. 3"
+    conditions = document(
+        1,
+        "| Позиция | Условие |\n|---|---|\n"
+        "| Место поставки | Доставка продукции осуществляется: автотранспортом за счет Поставщика, "
+        f"до склада Покупателя (Заказчика) по адресу {address}. |",
+    )
+    payer = "Поставщика" if same_payer else "Покупателя"
+    contract = document(
+        2,
+        f"Порядок отгрузки: Доставка за счет {payer}, до склада Покупателя по адресу {address}.",
+    )
+    result = Res()
+
+    agreed = await _check_delivery_conditions(SimpleNamespace(), result, conditions, contract)
+    assert agreed is same_payer
+    assert result.finish("").status == ("ok" if same_payer else "fail")
+    if agreed:
+        offer = document(3, "Доставка за счет Поставщика.")
+        _compare_winner_terms(result, offer, offer.text, contract, "5.3", agreed_delivery=agreed)
+        assert (
+            next(i for i in result.items if i["label"] == "Адрес поставки")["status"]
+            == "not_required"
+        )
+
+
+def test_delivery_charge_can_be_separate_even_with_prepaid_transport() -> None:
+    from epoz.checks.customer_rules import _delivery_price
+
+    assert _delivery_price("Доставка за счет Поставщика.") is None
+    assert _delivery_price("Цена продукции не включает доставку.")[0] == "отдельно"
+    assert _delivery_price("Цена продукции включает доставку.")[0] == "включена"
+
+
+@pytest.mark.parametrize(
     ("memo_present", "scanned", "expected"),
     [(False, False, "fail"), (True, False, "ok"), (False, True, "insufficient")],
 )

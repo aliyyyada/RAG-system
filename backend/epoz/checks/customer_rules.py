@@ -337,24 +337,26 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
                 f"Счёт от {date} не найден среди извлечённых предложений.",
             )
     references = re.finditer(
-        r"(запрос КП|СоЗ)\s*(?:№\s*)?([\w./()-]+)\s+от\s+(\d{2}\.\d{2}\.\d{4})",
+        r"\b(запрос\s+КП|СоЗ)\s*(?:№\s*)?((?=[\w./()–—-]*\d)[\w./()–—-]+)"
+        r"(?:\s+от\s+(\d{2}\.\d{2}\.\d{4}))?",
         listing,
         re.I,
     )
+    sources = list(_attachment_texts(ctx, note))
     for reference in references:
         label, number, date = reference.groups()
-        heading = (
-            REQUEST_TITLE
-            if label.casefold() == "запрос кп"
-            else (r"СоЗ|справка\s+о\s+закупке|сведения\s+о\s+закупке")
-        )
-        pattern = rf"^[ \t]*(?:#+[ \t]*)?(?:{heading})[ \t]*(?:№[ \t]*)?{re.escape(number)}\s*(?:от\s*)?{re.escape(date)}"
+        number = number.rstrip(".")
+        is_soz = label.casefold() == "соз"
+        identifier = _attachment_number_pattern(number)
+        if is_soz:
+            pattern = identifier
+        else:
+            when = rf"\s*(?:от\s*)?{re.escape(date)}" if date else ""
+            pattern = (
+                rf"^[ \t]*(?:#+[ \t]*)?(?:{REQUEST_TITLE})[ \t]*(?:№[ \t]*)?{identifier}{when}"
+            )
         proof = next(
-            (
-                (file, match[0])
-                for file, text in _attachment_texts(ctx, note)
-                if (match := _match(pattern, text))
-            ),
+            ((file, match[0]) for file, text in sources if (match := _match(pattern, text))),
             None,
         )
         if proof:
@@ -362,15 +364,43 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
             res.add(
                 f"{label} №{number}",
                 OK,
-                f"Найдено в «{proof_file.name}».",
+                f"Номер найден в «{proof_file.name}».",
                 _evidence(res, proof_file, clean_text(excerpt)),
             )
+        elif is_soz:
+            unreadable = [file.name for file in ctx.files if not file.ok]
+            res.add(
+                f"{label} №{number}",
+                INSUFFICIENT if unreadable else FAIL,
+                "Номер не найден в прочитанных файлах. Не удалось прочитать: "
+                + ", ".join(unreadable)
+                + "."
+                if unreadable
+                else "Номер указан только в перечне приложений. СоЗ в пакете отсутствует.",
+                _evidence(res, note, reference[0]),
+            )
+            if not unreadable:
+                res.summary = f"СоЗ №{number} указан в перечне приложений, но отсутствует в пакете."
         else:
             res.add(
                 f"{label} №{number}",
                 INSUFFICIENT,
-                f"Отдельный фрагмент с номером и датой {date} пока не подтверждён.",
+                "Текст запроса с указанными реквизитами не найден.",
             )
+
+
+def _attachment_number_pattern(number: str) -> str:
+    parts = {
+        "-": r"[ \t]*[-–—][ \t]*",
+        "–": r"[ \t]*[-–—][ \t]*",
+        "—": r"[ \t]*[-–—][ \t]*",
+        "(": r"[ \t]*\([ \t]*",
+        ")": r"[ \t]*\)[ \t]*",
+        "/": r"[ \t]*/[ \t]*",
+        ".": r"[ \t]*\.[ \t]*",
+    }
+    key = "".join(parts.get(char, re.escape(char)) for char in number)
+    return rf"(?<![\w/–—-]){key}(?![\w/–—-]|\.\d)"
 
 
 def _attachment_texts(ctx: Ctx, note: FileData | None):
@@ -2080,18 +2110,98 @@ def _delivery_price(text: str) -> tuple[str, str] | None:
     for value, pattern in (
         (
             "включена",
-            r"доставк\w*\s+включен[аоы]\s+в\s+(?:цену|стоимость)|"
-            r"(?:цен[аы]|стоимость)\b[^.!?]{0,80}?(?<!не )включа\w+[^.!?]{0,160}?(?:доставк|транспортиров)\w*",
+            r"(?:доставк\w*|ТЗР)\s+включен[аоы]?\s*(?:в\s+(?:цену|стоимость))|"
+            r"(?:цен[аы]|стоимость)\b[^.!?;]{0,80}?(?<!не )включа\w+[^.!?;]{0,160}?"
+            r"(?:доставк|транспортиров)\w*",
         ),
         (
             "отдельно",
-            r"доставк\w*\s+(?:оплачивается отдельно|не включен[аоы]\s+в\s+(?:цену|стоимость))",
+            r"(?:доставк\w*|ТЗР)\s+(?:оплачива(?:ется|ются)\s+(?:покупателем\s+)?отдельно|"
+            r"не\s+включен[аоы]?\s+в\s+(?:цену|стоимость))|"
+            r"(?:цен[аы]|стоимость)\b[^.!?;]{0,80}?не\s+включа\w+[^.!?;]{0,160}?"
+            r"(?:доставк|транспортиров)\w*",
         ),
     ):
         match = _match(pattern, norm_ws(text))
         if match:
             values[value] = match[0]
     return next(iter(values.items())) if len(values) == 1 else None
+
+
+DELIVERY_PAYER = r"доставк\w*.{0,70}?за\s+сч[её]т\s+(поставщика|покупателя)"
+DELIVERY_ADDRESS = (
+    r"(?:порядок отгрузки|место поставки|доставка).{0,130}?по адресу\s*[:,]?\s*([^\n]+)"
+)
+
+
+async def _check_delivery_conditions(
+    ctx: Ctx,
+    res: Res,
+    conditions: FileData | None,
+    contract: FileData | None,
+    *,
+    allow_model: bool = True,
+) -> bool:
+    if not conditions or not contract:
+        res.add("Место и порядок поставки", INSUFFICIENT, "Нужны основные условия и договор.")
+        return False
+    delivery = _field(conditions, CONDITION_FIELDS["Место поставки"])
+    order = _match(r"порядок отгрузки\s*:\s*([^\n]+)", contract.text)
+    if delivery and order:
+        left, right = delivery[1], order[1]
+        lp, rp = (_match(DELIVERY_PAYER, text) for text in (left, right))
+        la, ra = (_match(r"по адресу\s*[:,]?\s*([^\n]+)", text) for text in (left, right))
+        _evidence(res, conditions, left)
+        proof = _evidence(res, contract, order[0])
+        if (
+            lp
+            and rp
+            and _key(lp[1]) != _key(rp[1])
+            and not (conditions.scanned or contract.scanned)
+        ):
+            res.add(
+                "Сторона, несущая расходы на доставку",
+                FAIL,
+                f"Основные условия: за счёт {lp[1]}. Договор: за счёт {rp[1]}.",
+                proof,
+            )
+            return False
+        if lp and rp and la and ra and _key(lp[1]) == _key(rp[1]) and _key(la[1]) == _key(ra[1]):
+            simple = (
+                r"доставка(?: продукции)?(?: осуществляется\s*:?)?(?: автотранспортом)?\s+"
+                r"за сч[её]т (?:поставщика|покупателя),?\s+до склада (?:покупателя|заказчика)"
+                r"(?:\s*\(заказчика\))?"
+            )
+            if all(
+                re.fullmatch(simple, text[: addr.start()].strip(), re.I)
+                for text, addr in ((left, la), (right, ra))
+            ):
+                res.add(
+                    "Место и порядок поставки",
+                    OK,
+                    f"В основных условиях и договоре согласована доставка до склада покупателя "
+                    f"за счёт {rp[1]} по адресу {ra[1].rstrip('.')}.",
+                    proof,
+                )
+                return True
+            res.add(
+                "Место и расходы на доставку",
+                OK,
+                "В основных условиях и договоре совпадают адрес и сторона, несущая расходы.",
+                proof,
+            )
+    if (
+        allow_model
+        and conditions.id != contract.id
+        and await compare_delivery(ctx.settings, res, conditions, contract)
+    ):
+        return False
+    res.add(
+        "Место и порядок поставки",
+        INSUFFICIENT,
+        "Порядок доставки по двум документам не подтверждён.",
+    )
+    return False
 
 
 def _compare_winner_terms(
@@ -2102,6 +2212,7 @@ def _compare_winner_terms(
     code: str,
     *,
     agreed_payment: bool = False,
+    agreed_delivery: bool = False,
 ) -> None:
     """Сравниваем только однозначные условия и сохраняем доказательства из обоих файлов."""
     if code in {"5.1", "5.5"}:
@@ -2116,7 +2227,7 @@ def _compare_winner_terms(
         fields = (
             (
                 "Сторона, несущая расходы на доставку",
-                r"доставк\w*.{0,70}?за\s+сч[её]т\s+(поставщика|покупателя)",
+                DELIVERY_PAYER,
             ),
             (
                 "Включение доставки в цену",
@@ -2128,11 +2239,11 @@ def _compare_winner_terms(
             ("Срок и событие для поставки", None),
             (
                 "Сторона, несущая расходы на доставку",
-                r"доставк\w*.{0,70}?за\s+сч[её]т\s+(поставщика|покупателя)",
+                DELIVERY_PAYER,
             ),
             (
                 "Адрес поставки",
-                r"(?:порядок отгрузки|место поставки|доставка).{0,130}?по адресу\s*[:,]?\s*([^\n]+)",
+                DELIVERY_ADDRESS,
             ),
         )
     for label, pattern in fields:
@@ -2150,6 +2261,22 @@ def _compare_winner_terms(
         for file, value in ((offer, left), (contract, right)):
             if value:
                 _evidence(res, file, value[1])
+        if (
+            label == "Адрес поставки"
+            and agreed_delivery
+            and left is None
+            and right is not None
+            and _match(DELIVERY_PAYER, text)
+            and not _match(
+                r"\b(?:самовывоз|место поставки|адрес доставки|доставк\w*[^\n]{0,70}адрес)\b", text
+            )
+        ):
+            res.add(
+                label,
+                NOT_REQUIRED,
+                f"КП определяет сторону, несущую расходы. Адрес согласован в основных условиях и договоре: {right[1]}",
+            )
+            continue
         if label == "Срок оплаты" and agreed_payment and left is None and right is not None:
             clauses = re.findall(r"(?im)^\s*(?:условия|форма)\s+оплаты\s*[:–—-]\s*([^\n]+)", text)
             other_payment = _match(
@@ -2388,10 +2515,15 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
             )
         contract_price = _delivery_price(contract.text) if contract else None
         if contract and contract_price:
+            compared = source_price and source_price[0] != contract_price[0]
             res.add(
                 "ТЗР в договоре",
-                OK,
-                f"Договор: {contract_price[1]}.",
+                (INSUFFICIENT if contract.scanned or conditions.scanned else FAIL)
+                if compared
+                else OK,
+                f"Основные условия и договор расходятся: {source_price[1]}; {contract_price[1]}."
+                if compared
+                else f"Договор: {contract_price[1]}.",
                 _evidence(res, contract, contract_price[1]),
             )
         selected = _winning_offer(ctx, res, contract, note)
@@ -2400,43 +2532,12 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
     elif code in {"5.1", "5.3", "5.4", "5.5", "7.1"}:
         if code in {"5.1", "5.5", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Оплата",))
+        agreed_delivery = False
         if code in {"5.3", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Срок поставки",))
-            checked = False
-            place_verified = False
-            if code == "5.3" and contract and conditions:
-                delivery = _field(conditions, CONDITION_FIELDS["Место поставки"])
-                order = _match(r"порядок отгрузки\s*:\s*([^\n]+)", contract.text)
-                if delivery and order:
-
-                    def normalized_place(value: str) -> tuple[str, str] | None:
-                        payer = _match(r"за сч[её]т\s+(поставщика|покупателя)", value)
-                        address = _match(r"по адресу\s*[:,]?\s*([^\n]+)", value)
-                        if payer and address:
-                            return payer[1].casefold(), re.sub(r"[^\w]", "", address[1].casefold())
-                        return None
-
-                    left, right = normalized_place(delivery[1]), normalized_place(order[1])
-                    if left and left == right:
-                        place_verified = True
-                        _evidence(res, conditions, delivery[1])
-                        res.add(
-                            "Место и расходы на доставку",
-                            OK,
-                            "В основных условиях и договоре совпадают адрес и сторона, несущая расходы.",
-                            _evidence(res, contract, order[0]),
-                        )
-                checked = conditions.id != contract.id and await compare_delivery(
-                    ctx.settings, res, conditions, contract
-                )
-            if not checked:
-                res.add(
-                    "Место и порядок поставки",
-                    INSUFFICIENT,
-                    "Нужно подтвердить порядок передачи продукции."
-                    if place_verified
-                    else "Нужно сопоставить согласованное место, сторону, несущую расходы, и порядок передачи.",
-                )
+            agreed_delivery = await _check_delivery_conditions(
+                ctx, res, conditions, contract, allow_model=code == "5.3"
+            )
         if code in {"5.4", "7.1"}:
             _compare_conditions(res, conditions, contract, ("Срок исполнения",))
         if code in {"5.1", "5.3", "5.5"}:
@@ -2445,7 +2546,14 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                 agreed_payment = code in {"5.1", "5.5"} and any(
                     item["label"] == "Оплата" and item["status"] == OK for item in res.items
                 )
-                _compare_winner_terms(res, *selected, contract, code, agreed_payment=agreed_payment)
+                _compare_winner_terms(
+                    res,
+                    *selected,
+                    contract,
+                    code,
+                    agreed_payment=agreed_payment,
+                    agreed_delivery=agreed_delivery,
+                )
         if code == "7.1":
             subject_matches = _compare_subject(res, conditions, contract)
             _compare_quantity(res, conditions, contract, subject_matches)
