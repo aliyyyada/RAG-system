@@ -157,6 +157,59 @@ def test_sole_supplier_still_requires_declared_competition_document() -> None:
     assert res.values["available_files"][0]["file_id"] == note.id
 
 
+@pytest.mark.parametrize("price", ["11,00", "13,00"])
+def test_award_trace_compares_awarded_amount_with_minimum_valid_offer(price: str) -> None:
+    from epoz.checks.customer_rules import _award_trace
+
+    note = document(
+        1,
+        'Заключение договора на поставку с ООО "Первый", ИНН 5401971560.\n'
+        '2. Обоснование выбора поставщика: ООО "Первый" предложило минимальную цену.',
+        "note",
+    )
+    conditions = document(
+        2,
+        "| Позиция | Условие |\n|---|---|\n| Предмет договора | Поставка ключей |\n"
+        "| Объём закупаемой продукции | 5 штук |",
+    )
+    amount = {"11,00": 55, "13,00": 65}[price]
+    contract = document(
+        3,
+        'Договор поставки. ООО "Первый", ИНН 5401971560.\n'
+        "| № | Наименование продукции | Ед. изм. | Кол-во |\n|---|---|---|---|\n"
+        f"| 1 | Ключ | шт | 5 |\n\n3. Общая стоимость продукции: {amount} руб. 00 коп.",
+        "contract",
+    )
+    competition = document(
+        4,
+        "Конкурентный лист к заявке № 1\nПредмет договора: Поставка ключей\n\n"
+        "| № | Кол-во | Цена с НДС | Цена с НДС | Общая стоимость |\n|---|---|---|---|---|\n"
+        '| | | ООО "Первый" ТЗР включено | ООО "Второй" ТЗР включено | |\n'
+        f"| 1 | 5 | {price} | 12,20 | {amount},00 |",
+        "competition",
+    )
+    offers = [
+        document(
+            5,
+            f'Счет на оплату №55\nПоставщик ООО "Первый", ИНН 5401971560\nВсего к оплате: {amount},00',
+            "kp",
+        ),
+        document(
+            6,
+            'Счет на оплату №56\nПоставщик ООО "Второй", ИНН 7816111276\nИтого с НДС: 61,00',
+            "kp",
+        ),
+    ]
+    ctx = SimpleNamespace(
+        files=[*offers, note, conditions, competition, contract], run=SimpleNamespace(params={})
+    )
+    res = Res()
+
+    _award_trace(ctx, res, note, conditions, competition, contract)
+
+    assert res.finish("").status == ("ok" if price == "11,00" else "fail")
+
+
 async def test_winner_name_conflict_requests_clarification() -> None:
     note = document(1, 'Заключение договора на поставку с ООО "Тест", ИНН 1234567890.', "note")
     contract = document(2, 'Договор поставки\nООО "Тест"', "contract")

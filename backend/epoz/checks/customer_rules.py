@@ -1696,7 +1696,7 @@ def _compare_ledger(ctx: Ctx, res: Res, competition: FileData) -> None:
 
 def _ledger_offer_total(
     res: Res, ledger: FileData, supplier: str, offer: FileData, text: str
-) -> None:
+) -> tuple[Decimal, tuple[tuple[str, ...], ...], bool] | None:
     """Reconcile the supplier column with the tax-inclusive total for that invoice only."""
     gross = {
         amount: match[0]
@@ -1708,7 +1708,7 @@ def _ledger_offer_total(
         if (amount := parse_ru_number(match[1])) is not None
     }
     if len(gross) != 1:
-        return
+        return None
     for table in ledger.tables:
         start = next((i for i, row in enumerate(table) if _ordinal(row) == 1), 0)
         if not start:
@@ -1755,7 +1755,9 @@ def _ledger_offer_total(
             + (" Требуется проверить состав суммы." if expected != stated else ""),
             proof,
         )
-        return
+        delivery_included = bool(_match(r"\bТЗР\s+включен[оы]?\b", header[price_columns[0]]))
+        return (stated, tuple(map(tuple, rows)), delivery_included) if expected == stated else None
+    return None
 
 
 def _ledger_prices(res: Res, competition: FileData, supplier: str, offer: FileData) -> None:
@@ -1808,8 +1810,16 @@ def _price_from_total(text: str) -> tuple[Decimal, str] | None:
         r"(?:всего наименований[^\n]{0,45}на сумму|итого(?: с ндс)?)\s*:?\s*(\d[\d \u00a0]*[,.]\d{2})\s*(?:руб|rub)",
         text,
     )
-    value = parse_ru_number(match.group(1)) if match else None
-    return (value, match.group(0)) if value is not None and match else None
+    if match and (value := parse_ru_number(match[1])) is not None:
+        return value, match[0]
+    cents = _match(
+        r"^\s*(?:\d+\.\s*)?общая\s+стоимость\s+(?:продукции|договора)\s*:\s*"
+        r"(\d[\d \u00a0]*)(?:\s*\([^\n)]*\))?\s*руб\.?\s+(\d{1,2})\s*коп\b",
+        text,
+    )
+    if cents and (rubles := parse_ru_number(cents[1])) is not None:
+        return rubles + Decimal(cents[2]) / 100, cents[0].strip()
+    return None
 
 
 def _item_index(file: FileData) -> dict[str, list[tuple[list[str], str, str, str]]]:
@@ -1852,9 +1862,9 @@ def _offer_item_rows(text: str) -> list[str]:
     ]
 
 
-def _offer_quantity(row: str, expected_unit: str) -> tuple[Decimal, str] | None:
+def _offer_quantity(row: str, expected_unit: str, *, scanned: bool) -> tuple[Decimal, str] | None:
     for pattern in (
-        r"\b(?P<qty>\d+)\s+[|\[]?\s*(?P<unit>шт|кг|г|wt|wт|шt)",
+        r"\b(?P<qty>\d+)\s+[|\[]?\s*(?P<unit>шт|кг|г|wt|wт|шt|tut|ш)",
         r"\b(?P<unit>шт|кг|г)\s+(?P<qty>\d+)",
     ):
         for match in re.finditer(
@@ -1863,8 +1873,8 @@ def _offer_quantity(row: str, expected_unit: str) -> tuple[Decimal, str] | None:
             re.I,
         ):
             unit = match["unit"]
-            if unit.casefold() in {"wt", "wт", "шt"}:
-                if _quantity("1", expected_unit) != _quantity("1", "шт"):
+            if unit.casefold() in {"wt", "wт", "шt", "tut", "ш"}:
+                if not scanned or _quantity("1", expected_unit) != _quantity("1", "шт"):
                     continue
                 unit = "шт"
             price, total = parse_ru_number(match["price"]), parse_ru_number(match["total"])
@@ -1935,7 +1945,7 @@ def _compare_offer_items(ctx: Ctx, res: Res, contract: FileData | None, code: st
                 actual = (
                     _quantity(table_rows[0][2], table_rows[0][1])
                     if len(table_rows) == 1
-                    else _offer_quantity(line, unit)
+                    else _offer_quantity(line, unit, scanned=file.scanned)
                 )
                 requested = _quantity(quantity, unit)
                 same = actual and requested and actual == requested
@@ -2206,6 +2216,117 @@ async def _winner_comparison(
         "Технические характеристики",
         INSUFFICIENT,
         "Нужно подтвердить сопоставимость характеристик каждой позиции по КП и спецификации.",
+    )
+
+
+def _award_trace(
+    ctx: Ctx,
+    res: Res,
+    note: FileData | None,
+    conditions: FileData | None,
+    competition: FileData | None,
+    contract: FileData | None,
+) -> None:
+    subject_matches = _compare_subject(res, conditions, contract)
+    _compare_quantity(res, conditions, contract, subject_matches)
+    _competition_result(ctx, res, note, competition)
+    winner = _winning_offer(ctx, res, contract, note)
+    if not winner or not note or not contract or not competition:
+        return
+
+    company = SUPPLIER.search(norm_ws(note.text))
+    reason = _match(r"^2\.\s*обоснование выбора поставщика[^\n]*", note.text)
+    preference = reason and _match(r"предлож\w*\s+(?:наименьш\w*|минимальн\w*)\s+цен\w*", reason[0])
+    if not company or not preference:
+        res.add(
+            "Основание выбора",
+            INSUFFICIENT,
+            "В записке не подтверждён выбор поставщика по минимальной цене.",
+        )
+        return
+
+    _evidence(res, note, reason[0])
+    subject = _field(conditions, CONDITION_FIELDS["Предмет"])
+    ledger_subject = _match(r"\bпредмет\s+(?:договора|закупки)\s*:\s*([^\n]+)", competition.text)
+    if not subject or not ledger_subject or _key(subject[1]) != _key(ledger_subject[1]):
+        res.add(
+            "Предмет сравнения",
+            INSUFFICIENT,
+            "Предмет конкурентного листа не удалось связать с основными условиями.",
+        )
+        return
+    _evidence(res, competition, ledger_subject[0])
+    suppliers = _suppliers(competition)
+    records = list(_offer_records(ctx))
+    totals = {}
+    scopes = set()
+    missing = []
+    delivery = []
+    for supplier in suppliers:
+        offers = [
+            (file, text) for file, _, text, _ in records if _offer_from_supplier(text, supplier)
+        ]
+        result = (
+            _ledger_offer_total(res, competition, supplier, *offers[0])
+            if len(offers) == 1
+            else None
+        )
+        if result is None:
+            missing.append(supplier)
+        else:
+            totals[_org_key(supplier)] = result[0]
+            scopes.add(result[1])
+            delivery.append(result[2])
+
+    winner_total = totals.get(_org_key(company[1]))
+    if missing or winner_total is None or len(totals) < 2 or len(scopes) != 1 or not all(delivery):
+        res.add(
+            "Сопоставление предложений",
+            INSUFFICIENT,
+            "Не подтверждены итоги сопоставимых КП по одному набору позиций с учётом НДС и доставки."
+            + (f" Требуется сверка КП: {', '.join(missing)}." if missing else ""),
+        )
+        return
+    lowest = min(totals.values())
+    res.add(
+        "Основание выбора",
+        OK if winner_total == lowest else FAIL,
+        f"В записке указан выбор по минимальной цене. Итог КП победителя {winner_total:.2f} руб., "
+        f"минимальный сопоставимый итог по листу {lowest:.2f} руб.",
+    )
+    scope = next(iter(scopes))
+    ledger_total = _column_rows(competition, (r"^общаястоимость",))
+    scoped_totals = [
+        parse_ru_number(values[0]) for row, values in ledger_total if tuple(row) in scope
+    ]
+    if len(scoped_totals) != len(scope) or any(total is None for total in scoped_totals):
+        res.add(
+            "Итог расчёта",
+            INSUFFICIENT,
+            "Не извлечена общая стоимость выбранных позиций конкурентного листа.",
+        )
+    elif sum(scoped_totals, Decimal(0)) == winner_total:
+        res.add(
+            "Итог расчёта",
+            OK,
+            f"Стоимость позиций по конкурентному листу совпадает с КП победителя: {winner_total:.2f} руб.",
+        )
+    else:
+        res.add(
+            "Итог расчёта",
+            INSUFFICIENT,
+            "Итог расчёта отличается от суммы КП победителя. Нужно подтвердить, какие начисления включены.",
+        )
+    contract_total = _price_from_total(contract.text)
+    if not contract_total:
+        res.add("Стоимость договора", INSUFFICIENT, "Итоговая стоимость в договоре не извлечена.")
+        return
+    res.add(
+        "Стоимость договора",
+        OK if contract_total[0] == winner_total else INSUFFICIENT,
+        f"В договоре {contract_total[0]:.2f} руб., по КП победителя {winner_total:.2f} руб."
+        + (" Требуется подтвердить изменение цены." if contract_total[0] != winner_total else ""),
+        _evidence(res, contract, contract_total[1]),
     )
 
 
@@ -2777,19 +2898,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
     elif code == "6.3":
         _check_offer_replies(ctx, res, note)
     elif code == "7.5":
-        subject = _field(conditions, CONDITION_FIELDS["Предмет"])
-        quantity = _field(conditions, CONDITION_FIELDS["Объём"])
-        if conditions and subject and quantity:
-            for item in (subject, quantity):
-                _evidence(res, conditions, item[0])
-            res.add("Потребность и объём", OK, f"{subject[1]}. Объём: {quantity[1]}.")
-        _competition_result(ctx, res, note, competition)
-        await _winner_comparison(ctx, res, contract, note, conditions)
-        res.add(
-            "Прослеживаемость",
-            INSUFFICIENT,
-            "Нужно подтвердить, какие КП учтены в расчёте, способ сравнения и основание выбора поставщика.",
-        )
+        _award_trace(ctx, res, note, conditions, competition, contract)
     elif code == "6.9":
         _arithmetic(res, competition)
     elif code in {"6.6", "6.7", "6.8", "7.2"}:
