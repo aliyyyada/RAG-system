@@ -157,13 +157,13 @@ def test_sole_supplier_still_requires_declared_competition_document() -> None:
     assert res.values["available_files"][0]["file_id"] == note.id
 
 
-def test_winner_name_conflict_requests_clarification() -> None:
+async def test_winner_name_conflict_requests_clarification() -> None:
     note = document(1, 'Заключение договора на поставку с ООО "Тест", ИНН 1234567890.', "note")
     contract = document(2, 'Договор поставки\nООО "Тест"', "contract")
     ctx = SimpleNamespace(run=SimpleNamespace(params={"winner_name": "ООО Другая компания"}))
     res = Res()
 
-    _winner_comparison(ctx, res, contract, note)
+    await _winner_comparison(ctx, res, contract, note)
 
     assert res.finish("").status == "clarify"
     assert res.items[0]["label"] == "Победитель"
@@ -353,13 +353,43 @@ async def test_declared_request_requires_its_own_text(embedded: bool) -> None:
     result = await evaluate(ctx, "6.1")
     attachment_result = await evaluate(ctx, "1.1")
 
-    assert result.status == ("ok" if embedded else "insufficient")
+    assert result.status == ("ok" if embedded else "fail")
     assert (
         next(item for item in attachment_result.items if item["label"].startswith("Запрос КП"))[
             "status"
         ]
         == result.status
     )
+    if not embedded:
+        assert (await evaluate(ctx, "6.2")).status == "not_required"
+
+
+@pytest.mark.parametrize(
+    ("launch", "offer_date", "status"),
+    [
+        ("Дата запуска на согласование: 19.09.2026", "20 августа 2026", "ok"),
+        ("Закупка направлена на согласование 20.09.2026", "20.08.2026", "fail"),
+        ("Поставка, дата расчёта НМЦ 19.09.2026", "20.08.2026", "insufficient"),
+    ],
+)
+def test_offer_freshness_uses_dates_for_the_supplier_in_the_ledger(launch, offer_date, status):
+    from epoz.checks.customer_rules import _check_offer_freshness
+
+    note = document(1, launch, "note")
+    ledger = document(2, '| Позиция | ООО "Тест" |\n|---|---|\n| Ключ | 10 |', "competition")
+    offer = document(
+        3, f'Счет на оплату №446 от {offer_date}\nПоставщик ООО "Тест", ИНН 5401971560', "kp"
+    )
+    other = document(
+        4, 'Счет на оплату №447 от 11.01.2026\nПоставщик ООО "Другой", ИНН 7816111276', "kp"
+    )
+    res = Res()
+
+    _check_offer_freshness(SimpleNamespace(files=[note, ledger, offer, other]), res, ledger)
+
+    assert res.finish("").status == status
+    if status != "insufficient":
+        assert {q["file_id"] for q in res.quotes} == {1, 3}
 
 
 @pytest.mark.parametrize("agreed_payment", [True, False])

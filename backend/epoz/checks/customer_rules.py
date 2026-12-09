@@ -6,6 +6,7 @@ import asyncio
 import re
 from collections import defaultdict
 from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -382,10 +383,14 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
             if not unreadable:
                 res.summary = f"СоЗ №{number} указан в перечне приложений, но отсутствует в пакете."
         else:
+            absent = all(file.ok for file in ctx.files) and _find_request(ctx, note) is None
             res.add(
                 f"{label} №{number}",
-                INSUFFICIENT,
-                "Текст запроса с указанными реквизитами не найден.",
+                FAIL if absent else INSUFFICIENT,
+                "Запрос указан в перечне приложений, но отсутствует в пакете."
+                if absent
+                else "Текст запроса с указанными реквизитами не найден.",
+                _evidence(res, note, reference[0]),
             )
 
 
@@ -1409,19 +1414,39 @@ def _offer_seller(text: str) -> str:
     return re.split(r"(?i)\b(?:поку[пл]атель|заказчик|плательщик)\b", text, maxsplit=1)[0]
 
 
+OFFER_DATE = r"\bот\s*(\d{1,2}\.\d{1,2}\.\d{4}|\d{1,2}\s+[а-яё]+\s+\d{4})\b"
+APPROVAL_DATE = (
+    r"(?:дата\s+(?:запуска|направления)(?:\s+закупки)?\s+на\s+согласование|"
+    r"закупка\s+(?:запущена|направлена)\s+на\s+согласование)"
+    r"[ \t:–—-]*(\d{1,2}\.\d{1,2}\.\d{4})\b"
+)
+
+
+def _procurement_date(value: str) -> date | None:
+    parts = value.casefold().split() if "." not in value else value.split(".")
+    names = (
+        "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+    )
+    try:
+        day, month, year = parts
+        return date(int(year), int(month) if month.isdigit() else names.index(month) + 1, int(day))
+    except ValueError:
+        return None
+
+
 def _check_offer_replies(ctx: Ctx, res: Res, note: FileData | None) -> None:
     records = list(_offer_records(ctx))
     if not records:
         res.add("Ответы поставщиков", INSUFFICIENT, "Читаемые ответы или счета не найдены.")
         return
     for file, inn, _, header in records:
-        date = _match(r"\bот\s*(\d{1,2}\.\d{1,2}\.\d{4}|\d{1,2}\s+[а-яё]+\s+\d{4})\b", header)
+        dated = _match(OFFER_DATE, header)
         document_number = _match(r"(?:№|N[°o])\s*([\w/-]+)", header)
         number = document_number[1] if document_number else "не прочитан"
         res.add(
             "Реквизиты предложения",
-            OK if date and document_number else INSUFFICIENT,
-            f"ИНН {inn}, номер {number}, дата {date[1] if date else 'не прочитана'}.",
+            OK if dated and document_number else INSUFFICIENT,
+            f"ИНН {inn}, номер {number}, дата {dated[1] if dated else 'не прочитана'}.",
             _evidence(res, file, header),
         )
     request = _find_request(ctx, note)
@@ -1491,11 +1516,7 @@ def _threshold(
         "Анализ рынка: корректировка цены ранее приобретённой продукции по пп. 5.5–5.7 либо не менее трёх предложений разных поставщиков. Во втором случае датировка КП — не ранее 30 дней до запуска закупки на согласование.",
     )
     if code == "6.5":
-        res.add(
-            "Актуальность",
-            INSUFFICIENT,
-            "Для способа с ценовыми предложениями нужны даты каждого применённого КП и дата запуска на согласование. Дата расчёта НМЦ её не заменяет.",
-        )
+        _check_offer_freshness(ctx, res, competition)
         return
     names: set[str] = set()
     for table in competition.tables if competition else []:
@@ -1545,6 +1566,79 @@ def _offer_org_key(name: str) -> str:
     return _org_key(name).translate(str.maketrans("abcehkmoptxy", "авсенкмортху"))
 
 
+def _offer_from_supplier(text: str, supplier: str) -> bool:
+    return any(
+        _offer_org_key(company) == _offer_org_key(supplier)
+        for company in re.findall(r'["«“*]([^"«»“”*\n]{2,100})["»”*]', _offer_seller(text))
+    )
+
+
+def _check_offer_freshness(ctx: Ctx, res: Res, competition: FileData | None) -> None:
+    approvals = {
+        parsed: (file, match[0])
+        for file in ctx.files
+        if file.ok and file.role not in {"kp", "registry"}
+        for match in re.finditer(APPROVAL_DATE, file.text, re.I)
+        if (parsed := _procurement_date(match[1])) is not None
+    }
+    if len(approvals) != 1:
+        res.add(
+            "Дата запуска на согласование",
+            INSUFFICIENT,
+            "Дата запуска закупки на согласование не найдена."
+            if not approvals
+            else "В пакете указаны разные даты запуска закупки на согласование.",
+        )
+        return
+    approved, (source, excerpt) = next(iter(approvals.items()))
+    _evidence(res, source, excerpt)
+    suppliers = _suppliers(competition)
+    if not suppliers:
+        res.add(
+            "Применённые КП",
+            INSUFFICIENT,
+            "В конкурентном листе не определены поставщики, чьи КП учтены.",
+        )
+        return
+    records = list(_offer_records(ctx))
+    for supplier in suppliers:
+        offers = [
+            (file, header)
+            for file, _, text, header in records
+            if _offer_from_supplier(text, supplier)
+        ]
+        if len(offers) != 1:
+            res.add(
+                "Применённое КП",
+                INSUFFICIENT,
+                f"Для «{supplier}» не определено единственное КП из расчёта.",
+            )
+            continue
+        file, header = offers[0]
+        matched = _match(OFFER_DATE, header)
+        issued = _procurement_date(matched[1]) if matched else None
+        if issued is None:
+            res.add(
+                "Дата КП",
+                INSUFFICIENT,
+                f"Не прочитана дата КП «{supplier}».",
+                _evidence(res, file, header),
+            )
+            continue
+        lag = (approved - issued).days
+        res.add(
+            "Актуальность КП",
+            OK if 0 <= lag <= 30 else INSUFFICIENT if file.scanned or source.scanned else FAIL,
+            f"«{supplier}»: КП от {issued:%d.%m.%Y}, запуск на согласование {approved:%d.%m.%Y}. "
+            + (
+                f"Разница {lag} дн., предел 30 дн."
+                if lag >= 0
+                else "КП датировано позже запуска на согласование."
+            ),
+            _evidence(res, file, header),
+        )
+
+
 def _named_quotes(file: FileData, company: str) -> str | None:
     key = _org_key(company)
     return next(
@@ -1569,10 +1663,7 @@ def _compare_ledger(ctx: Ctx, res: Res, competition: FileData) -> None:
         matches = [
             (offer, inn, text, header)
             for offer, inn, text, header in offers
-            if any(
-                _offer_org_key(company) == _offer_org_key(name)
-                for company in re.findall(r'["«“*]([^"«»“”*\n]{2,100})["»”*]', _offer_seller(text))
-            )
+            if _offer_from_supplier(text, name)
         ]
         res.add(
             "Поставщик в конкурентном листе",
@@ -2075,8 +2166,12 @@ def _winning_offer(
     return offer, text
 
 
-def _winner_comparison(
-    ctx: Ctx, res: Res, contract: FileData | None, note: FileData | None
+async def _winner_comparison(
+    ctx: Ctx,
+    res: Res,
+    contract: FileData | None,
+    note: FileData | None,
+    conditions: FileData | None = None,
 ) -> None:
     selected = _winning_offer(ctx, res, contract, note)
     if selected is None or contract is None:
@@ -2095,9 +2190,18 @@ def _winner_comparison(
             status,
             f"КП: {op[0]} руб.; договор: {cp[0]} руб. Сверяется итог закупки с учётом состава позиций и налогов.",
         )
-    _compare_winner_terms(res, offer, text, contract, "5.1")
+    agreed_payment = agreed_delivery = False
+    if conditions:
+        _compare_conditions(res, conditions, contract, ("Оплата",))
+        agreed_payment = any(
+            item["label"] == "Оплата" and item["status"] == OK for item in res.items
+        )
+        agreed_delivery = await _check_delivery_conditions(
+            ctx, res, conditions, contract, allow_model=False
+        )
+    _compare_winner_terms(res, offer, text, contract, "5.1", agreed_payment=agreed_payment)
     _compare_winner_terms(res, offer, text, contract, "5.2")
-    _compare_winner_terms(res, offer, text, contract, "5.3")
+    _compare_winner_terms(res, offer, text, contract, "5.3", agreed_delivery=agreed_delivery)
     res.add(
         "Технические характеристики",
         INSUFFICIENT,
@@ -2325,6 +2429,75 @@ def _compare_winner_terms(
 
 def _key(value: str) -> str:
     return re.sub(r"[^\w]", "", value.casefold().replace("ё", "е"))
+
+
+def _compare_ledger_specification(
+    res: Res, conditions: FileData | None, ledger: FileData | None, contract: FileData | None
+) -> None:
+    if not conditions or not ledger or not contract:
+        res.add(
+            "Характеристики",
+            INSUFFICIENT,
+            "Нужны основные условия, конкурентный лист и спецификация.",
+        )
+        return
+    names = {
+        file.id: [
+            (row, label)
+            for row, (label,) in _column_rows(file, (column,))
+            if _ordinal(row) is not None
+        ]
+        for file, column in (
+            (ledger, r"^наименованиекаждойединицы"),
+            (contract, r"^наименованиепродукциипоенс"),
+        )
+    }
+    if ledger.id == contract.id:
+        res.add(
+            "Характеристики",
+            INSUFFICIENT,
+            "В одном файле не выделены отдельные таблицы листа и спецификации.",
+        )
+        return
+    expected, actual = names[ledger.id], names[contract.id]
+
+    def normalize(label: str) -> str:
+        return norm_ws(label).casefold().replace("c", "с").replace("x", "х")
+
+    contract_lines = {normalize(label): row for row, label in actual}
+    requirements = r"^технические(?:требования|характеристики)"
+    separately_specified = _field(
+        conditions, r"^технические\s+(?:требования|характеристики)"
+    ) or any(_ordinal(row) is not None for row, _ in _column_rows(ledger, (requirements,)))
+    if (
+        expected
+        and len(expected) == len(actual) == len(contract_lines)
+        and len({normalize(label) for _, label in expected}) == len(expected)
+        and all(
+            _article_numbers(label) and normalize(label) in contract_lines for _, label in expected
+        )
+    ):
+        for row, label in expected:
+            _row_evidence(res, ledger, row)
+            res.add(
+                "Характеристики позиции",
+                OK,
+                f"Артикул и описание в конкурентном листе совпадают со спецификацией: {label}.",
+                _row_evidence(res, contract, contract_lines[normalize(label)]),
+            )
+        if not separately_specified:
+            return
+        res.add(
+            "Технические требования",
+            INSUFFICIENT,
+            "Нужно сопоставить требования, приведённые отдельно от описания позиции.",
+        )
+    else:
+        res.add(
+            "Характеристики",
+            INSUFFICIENT,
+            "Не найдены однозначно связанные описания позиций конкурентного листа и спецификации.",
+        )
 
 
 def _term_value(text: str, term: str) -> tuple[str, str] | None:
@@ -2557,13 +2730,9 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         if code == "7.1":
             subject_matches = _compare_subject(res, conditions, contract)
             _compare_quantity(res, conditions, contract, subject_matches)
-            res.add(
-                "Характеристики",
-                INSUFFICIENT,
-                "Нужны связанные позиции с подтверждёнными техническими требованиями.",
-            )
+            _compare_ledger_specification(res, conditions, competition, contract)
     elif code in {"5.7", "7.4"}:
-        _winner_comparison(ctx, res, contract, note)
+        await _winner_comparison(ctx, res, contract, note, conditions)
     elif code in {"1.4", "6.4", "6.5"}:
         _threshold(ctx, res, note, competition, code)
         if code == "1.4":
@@ -2571,17 +2740,23 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
     elif code in {"6.1", "6.2"}:
         found = _find_request(ctx, note)
         if found is None:
-            unreadable = any(f.role == "request" and not f.ok for f in ctx.files)
+            unreadable = any(not f.ok for f in ctx.files)
             attachments = _match(DECLARED_ATTACHMENTS, note.text) if note else None
             declared = attachments and _match(REQUEST_TITLE, attachments[1])
             res.add(
                 "Запрос КП",
-                INSUFFICIENT if unreadable or declared else NOT_REQUIRED,
-                "Запрос приложен, но его текст не прочитан."
+                INSUFFICIENT
                 if unreadable
-                else "Запрос указан в приложениях к записке. Текст самого запроса в пакете не найден."
-                if declared
-                else "Запрос КП необязателен. Читаемый запрос в пакете не обнаружен.",
+                else FAIL
+                if declared and code == "6.1"
+                else NOT_REQUIRED,
+                "В прочитанных файлах запрос не найден. Часть файлов не удалось прочитать."
+                if unreadable
+                else "Запрос указан в перечне приложений, но отсутствует в пакете."
+                if declared and code == "6.1"
+                else "Запрос КП отсутствует. Проверка Приложения №14 неприменима."
+                if code == "6.2"
+                else "Запрос КП необязателен и в пакете отсутствует.",
             )
         elif code == "6.1":
             request, excerpt = found
@@ -2609,7 +2784,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                 _evidence(res, conditions, item[0])
             res.add("Потребность и объём", OK, f"{subject[1]}. Объём: {quantity[1]}.")
         _competition_result(ctx, res, note, competition)
-        _winner_comparison(ctx, res, contract, note)
+        await _winner_comparison(ctx, res, contract, note, conditions)
         res.add(
             "Прослеживаемость",
             INSUFFICIENT,
