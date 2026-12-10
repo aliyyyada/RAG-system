@@ -6,11 +6,16 @@ Tesseract — отдельная программа, установленная 
 """
 
 import io
+import re
 import shutil
 import subprocess  # noqa: S404 — запускаем только tesseract с фиксированными аргументами
+import time
+from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
+from statistics import median
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.ingest.errors import ParseError
 from app.ingest.text_blocks import point_of
@@ -33,15 +38,41 @@ def tesseract_available() -> bool:
     return shutil.which("tesseract") is not None
 
 
-def ocr_image(image: Image.Image, languages: str, dpi: int, timeout: int) -> OcrResult:
+def ocr_image(
+    image: Image.Image, languages: str, dpi: int, timeout: int, *, retry_invoice_row: bool = False
+) -> OcrResult:
     exe = shutil.which("tesseract")
     if exe is None:
         raise ParseError("OCR недоступен: в образе не установлен tesseract", stage="ocr")
+    deadline = time.monotonic() + timeout
+    original = _recognize(exe, image, languages, dpi, timeout)
+    if retry_invoice_row:
+        try:
+            return _retry_invoice_row(exe, image, languages, dpi, deadline, original)
+        except (ParseError, ValueError, OSError):
+            # Повторный проход — дополнение к уже распознанной странице.
+            pass
+    return parse_tsv(original)
+
+
+def _recognize(
+    exe: str,
+    image: Image.Image,
+    languages: str,
+    dpi: int,
+    timeout: float,
+    *,
+    psm: str = "3",
+    digits_only: bool = False,
+) -> str:
     buf = io.BytesIO()
     image.convert("L").save(buf, format="PNG")
+    args = [exe, "stdin", "stdout", "-l", languages, "--dpi", str(dpi), "--psm", psm]
+    if digits_only:
+        args += ["-c", "tessedit_char_whitelist=0123456789,. "]
     try:
         proc = subprocess.run(  # noqa: S603 — аргументы фиксированы, без shell
-            [exe, "stdin", "stdout", "-l", languages, "--dpi", str(dpi), "--psm", "3", "tsv"],
+            [*args, "tsv"],
             input=buf.getvalue(),
             capture_output=True,
             timeout=timeout,
@@ -52,7 +83,7 @@ def ocr_image(image: Image.Image, languages: str, dpi: int, timeout: int) -> Ocr
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
         raise ParseError(f"OCR завершился с ошибкой: {err[-1] if err else proc.returncode}", "ocr")
-    return parse_tsv(proc.stdout.decode("utf-8", "replace"))
+    return proc.stdout.decode("utf-8", "replace")
 
 
 def parse_tsv(tsv: str) -> OcrResult:
@@ -98,3 +129,158 @@ def parse_tsv(tsv: str) -> OcrResult:
             out.append(text)
     confidence = sum(confs) / len(confs) if confs else 0.0
     return OcrResult(paragraphs=out, confidence=confidence)
+
+
+_INVOICE = re.compile(r"\bсч[её]т\s+(?:на\s+оплату\s+)?№", re.I)
+_INVOICE_TABLE = re.compile(r"\bтовары\b.*\bкол(?:ичество|-?во)\b.*\bцен[аы]\b.*\bсумма\b", re.I)
+_ARTICLE = re.compile(r"(?<!\d)\d{4}\s*[-–—]\s*\d{4}(?!\d)")
+_MONEY = r"\d[\d ]*[,.]\d{2}"
+_INVOICE_COLUMNS = re.compile(
+    rf"\s+(\d+)[\] |]*\s*([a-zа-яё]{{1,4}})\s+(\d+[,.]\d{{2}})\s+({_MONEY})$",
+    re.I,
+)
+_RETRY_AMOUNTS = re.compile(rf"(\d+)\s+(\d+(?:[,.]\d{{2}})?)\s+({_MONEY})")
+
+
+@dataclass(frozen=True)
+class _Word:
+    text: str
+    left: int
+    top: int
+    width: int
+    height: int
+
+
+def _ocr_lines(tsv: str) -> list[list[_Word]]:
+    lines: dict[tuple[int, int, int], list[_Word]] = defaultdict(list)
+    for row in tsv.splitlines()[1:]:
+        cols = row.split("\t")
+        if len(cols) < 12 or cols[0] != "5" or not cols[11].strip():
+            continue
+        key = tuple(map(int, cols[2:5]))
+        lines[key].append(_Word(cols[11].strip(), *map(int, cols[6:10])))
+    return list(lines.values())
+
+
+def _money(text: str) -> Decimal:
+    return Decimal(text.replace(" ", "").replace(",", "."))
+
+
+def _retry_invoice_row(
+    exe: str, image: Image.Image, languages: str, dpi: int, deadline: float, tsv: str
+) -> OcrResult:
+    result = parse_tsv(tsv)
+    if not _INVOICE.search(result.text):
+        return result
+
+    lines = _ocr_lines(tsv)
+    line_texts = [" ".join(word.text for word in line) for line in lines]
+    for index, header in enumerate(line_texts[:-1]):
+        if not _INVOICE_TABLE.search(header):
+            continue
+        line, row = lines[index + 1], line_texts[index + 1]
+        article = _ARTICLE.search(row)
+        values = _INVOICE_COLUMNS.search(row)
+        if not article or not values:
+            continue
+        qty, unit, price, total = values.groups()
+        product = row[: values.start()].strip()
+        if _money(qty) * _money(price) == _money(total):
+            return result
+
+        # Скос оцениваем по шапке; повторно читаем только строку счета, а не страницу.
+        words = lines[index]
+        first = next(
+            (word for word in words if word.text.casefold().strip(":.(),") == "товары"), None
+        )
+        if first is None:
+            continue
+        last = words[-1]
+        run = last.left - first.left
+        slope = (last.top - first.top) / run if run else 0.0
+        if not 0 <= abs(slope) <= 0.08:
+            return result
+
+        fragments = []
+        offset = 0
+        for word in line:
+            fragments.append((offset, word))
+            offset += len(word.text) + 1
+
+        cells = [_span_words(fragments, values.span(i)) for i in (1, 3, 4)]
+        if not all(cells) or index + 2 >= len(lines):
+            return result
+        subtotal = re.match(rf"итого\s*:\s*({_MONEY})", line_texts[index + 2], re.I)
+        if not subtotal:
+            return result
+        numbers = _ocr_cells(image.convert("L"), cells, slope)
+        refined = _RETRY_AMOUNTS.fullmatch(
+            _read_crop(exe, numbers, languages, dpi, deadline, digits_only=True)
+        )
+        if not refined:
+            return result
+        qty, price, total = refined.groups()
+        if price.isdigit() and len(price) >= 3:
+            price = f"{price[:-2]}.{price[-2:]}"
+        if _money(qty) * _money(price) != _money(total) or _money(subtotal[1]) != _money(total):
+            return result
+
+        updated = f"{product} {qty} {unit} {price} {total}"
+        # TSV склеивает строки того же абзаца. Подменяем только однозначную строку товара.
+        for i, paragraph in enumerate(result.paragraphs):
+            if paragraph.count(row) == 1:
+                result.paragraphs[i] = paragraph.replace(row, updated, 1)
+                break
+        return result
+
+    return result
+
+
+def _span_words(fragments: list[tuple[int, _Word]], span: tuple[int, int]) -> list[_Word]:
+    lo, hi = span
+    return [word for offset, word in fragments if lo < offset + len(word.text) and offset < hi]
+
+
+def _ocr_cells(image: Image.Image, cells: list[list[_Word]], slope: float) -> Image.Image:
+    height = round(median(max(word.height for word in cell) for cell in cells) * 0.86)
+    strips: list[Image.Image] = []
+    for cell in cells:
+        left = cell[0].left
+        width = cell[-1].left + cell[-1].width - left
+        top = median(word.top + word.height / 2 for word in cell) - (height + width * slope) / 2
+        if not 8 <= height <= 140 or not 8 <= width <= 2400:
+            raise ValueError("Размер ячейки выходит за границы повторного OCR")
+        strips.append(
+            image.transform(
+                (width, height),
+                Image.Transform.AFFINE,
+                (1, 0, left, slope, 1, top),
+                resample=Image.Resampling.BICUBIC,
+                fillcolor=255,
+            )
+        )
+    joined = Image.new(
+        "L", (sum(strip.width for strip in strips) + 40 * (len(strips) - 1), height), 255
+    )
+    offset = 0
+    for strip in strips:
+        joined.paste(strip, (offset, 0))
+        offset += strip.width + 40
+    padded = ImageOps.expand(joined, border=10, fill=255)
+    return padded.resize((padded.width * 3, padded.height * 3), Image.Resampling.BICUBIC)
+
+
+def _read_crop(
+    exe: str,
+    image: Image.Image,
+    languages: str,
+    dpi: int,
+    deadline: float,
+    *,
+    digits_only: bool = False,
+) -> str:
+    remaining = min(3.0, deadline - time.monotonic())
+    if remaining <= 0:
+        return ""
+    tsv = _recognize(exe, image, languages, dpi, remaining, psm="7", digits_only=digits_only)
+    return " ".join(parse_tsv(tsv).paragraphs)

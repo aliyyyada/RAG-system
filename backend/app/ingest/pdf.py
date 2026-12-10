@@ -141,7 +141,13 @@ def _parse_page(page: Any, page_no: int, settings: Settings, result: ParsedFile)
 
 def _ocr_page(page: Any, page_no: int, settings: Settings, result: ParsedFile) -> None:
     image = page.to_image(resolution=settings.ocr_dpi).original
-    ocr = ocr_image(image, settings.ocr_languages, settings.ocr_dpi, settings.ocr_timeout_seconds)
+    ocr = ocr_image(
+        image,
+        settings.ocr_languages,
+        settings.ocr_dpi,
+        settings.ocr_timeout_seconds,
+        retry_invoice_row=True,
+    )
     result.ocr_pages += 1
     chars = sum(len(p) for p in ocr.paragraphs)
     if chars < 20:
