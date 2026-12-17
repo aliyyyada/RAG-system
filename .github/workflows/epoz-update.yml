@@ -28,7 +28,8 @@ jobs:
           printf '%s\n' "$APP_VERSION" > VERSION
           printf '%s\n' "rag/backend:$APP_VERSION" "rag/proxy:$APP_VERSION" > images.txt
           docker save -o images.tar "rag/backend:$APP_VERSION" "rag/proxy:$APP_VERSION"
-          sha256sum images.tar > SHA256SUMS
+          sha256sum images.tar images.txt VERSION docker-compose*.yml scripts/offline/update.ps1 epoz-delphi.md > SHA256SUMS
+          sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: epoz-odbc-update

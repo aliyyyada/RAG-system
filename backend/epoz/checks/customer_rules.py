@@ -12,6 +12,7 @@ from typing import Any
 
 from app.core.flags import get_flag
 from epoz import loader, okpd2, okved2
+from epoz.checks import ens
 from epoz.checks.customer_llm import compare_delivery, compare_okpd2_name, review_goz_clause
 from epoz.checks.extract import DAYS_RE, payment_clauses
 from epoz.checks.pkg import FileData, clean_text
@@ -1188,7 +1189,7 @@ def _reference(res: Res, title: str, label: str, text: str) -> None:
     res.epoz.append({"part": title, "part_title": title, "label": label, "text": text})
 
 
-def _ens(
+async def _ens(
     ctx: Ctx,
     res: Res,
     code: str,
@@ -1220,26 +1221,21 @@ def _ens(
     if code == "2.2":
         return
     if code == "2.4":
-        positions = list(_column_rows(contract, (r"^наименование.*енс",))) or list(
-            _column_rows(contract, (r"^наименованиепродукции|^наименованиекаждойединицы|^товар$",))
-        )
-        if not contract or not positions:
-            res.add(
-                "Сопоставление с ЕНС",
-                INSUFFICIENT,
-                "В спецификации не извлечены наименования позиций.",
-            )
-            return
-        names = [sq(name) for _, (name,) in positions]
-        for row, (name,) in positions:
-            if names.count(sq(name)) != 1:
-                res.add(
-                    "Сопоставление с ЕНС",
-                    INSUFFICIENT,
-                    f"Наименование «{name}» встречается в нескольких позициях договора.",
-                )
-                continue
-            _ens_card(ctx, res, contract, row, name)
+        sources = [
+            f
+            for f in ctx.files
+            if f.ok and (f is contract or f.role in ("contract", "tz", "competition"))
+        ]
+        async for file, pos, row, index, linked in ens.grouped(ctx, sources, contract):
+            await ens.compare(ctx, res, file, pos, row, index, linked)
+            if (
+                (file is contract or file.role == "contract")
+                and pos.name
+                and not ctx.cache.get("ens", {}).get("error")
+            ):
+                _ens_card(ctx, res, file, row, pos.name, unit_only=True)
+        if not res.values.get("ens"):
+            res.add("Сопоставление с ЕНС", INSUFFICIENT, "Позиции не извлечены.")
         return
     values = list(_column_rows(contract, (r"^коденс", r"наименование.*енс")))
     if not contract or not values:
@@ -1254,7 +1250,7 @@ def _ens(
             _match(r"^отсутствует$|^нет$|^[-—]$", ens_code)
             or _match(r"^отсутствует$|^нет$|^[-—]$", name)
         )
-        status = INSUFFICIENT if not _match(r"^\d{4,}$", ens_code) else OK
+        status = OK if not absent and len(ens_code.strip()) <= 20 else INSUFFICIENT
         if absent and not contract.scanned and code == "2.3":
             status = FAIL
         res.add(
@@ -1267,7 +1263,9 @@ def _ens(
         )
 
 
-def _ens_card(ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str) -> None:
+def _ens_card(
+    ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str, *, unit_only: bool = False
+) -> None:
     cards = []
     for file in ctx.files:
         if not file.ok or file.id == contract.id:
@@ -1281,14 +1279,15 @@ def _ens_card(ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str)
             cards.append((file, card_names[0][0]))
     if len(cards) != 1:
         res.add(
-            "Карточка ЕНС",
+            "2.4.3 Единица измерения" if unit_only else "Карточка ЕНС",
             INSUFFICIENT,
             f"Для позиции «{name}» нужна однозначно связанная карточка ЕНС с таким наименованием.",
         )
         return
     card, name_field = cards[0]
     _row_evidence(res, contract, row)
-    res.add("2.4.2 Наименование ЕНС", OK, name, _evidence(res, card, name_field))
+    if not unit_only:
+        res.add("2.4.2 Наименование ЕНС", OK, name, _evidence(res, card, name_field))
     units = {
         cells[1]
         for candidate, cells in _column_rows(contract, (r"^наименование", r"^ед\.?изм"))
@@ -1313,6 +1312,8 @@ def _ens_card(ctx: Ctx, res: Res, contract: FileData, row: list[str], name: str)
             INSUFFICIENT,
             "Нет однозначной базовой единицы в карточке или в строке договора.",
         )
+    if unit_only:
+        return
     for number, classifier in (("2.4.4", "ОКПД"), ("2.4.5", "ОКВЭД")):
         syntax = okved2.CODE.pattern if classifier == "ОКВЭД" else r"\d{2}(?:\.\d{2,3})+"
         pattern = rf"\b{classifier}\s*2?\s*[:№]?\s*({syntax})(?![.\d])"
@@ -2776,8 +2777,10 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                     _evidence(res, conditions, subject[1]) if conditions else None,
                 )
     elif code in {"2.2", "2.3", "2.4"}:
-        _ens(ctx, res, code, note, conditions, contract)
-        if codes_to_check := res.values.get("okved2_codes"):
+        await _ens(ctx, res, code, note, conditions, contract)
+        if not ctx.cache.get("ens", {}).get("error") and (
+            codes_to_check := res.values.get("okved2_codes")
+        ):
             catalog = (await get_flag(ctx.session, okved2.FLAG, {})).get("codes", {})
             if catalog:
                 for value in sorted(set(codes_to_check)):

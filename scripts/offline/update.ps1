@@ -37,15 +37,13 @@ foreach ($img in Get-Content (Join-Path $Bundle images.txt)) {
   if ((D image inspect --format '{{.Architecture}}' $img) -ne "amd64") { throw "Wrong architecture: $img" }
 }
 # Preserve existing database and Ollama image versions; do not silently upgrade infrastructure.
-$envText = Get-Content .env -Raw
-if ($envText -match '(?m)^APP_VERSION=') { $envText = $envText -replace '(?m)^APP_VERSION=.*$',"APP_VERSION=$version" }
-else { $envText += "`r`nAPP_VERSION=$version`r`n" }
-if ($envText -notmatch '(?m)^EXTERNAL_SEARCH_API_KEY=') { $envText += "`r`nEXTERNAL_SEARCH_API_KEY=`r`n" }
-if ($envText -notmatch '(?m)^EXTERNAL_SEARCH_LIMIT=') { $envText += "`r`nEXTERNAL_SEARCH_LIMIT=50`r`n" }
 $stage = Join-Path $backup "candidate"
 New-Item -ItemType Directory $stage | Out-Null
 Copy-Item (Join-Path $Bundle docker-compose.yml),(Join-Path $Bundle docker-compose.cpu.yml) $stage
-[IO.File]::WriteAllText((Join-Path $stage ".env"),$envText,(New-Object Text.UTF8Encoding($false)))
+Copy-Item .env $stage
+$manifest = Join-Path $stage docker-compose.yml
+$yaml = [IO.File]::ReadAllText($manifest).Replace('${APP_VERSION:-dev}', $version)
+[IO.File]::WriteAllText($manifest,$yaml,(New-Object Text.UTF8Encoding($false)))
 $next = D compose --project-directory $stage -f (Join-Path $stage docker-compose.yml) config --format json | Out-String | ConvertFrom-Json
 foreach ($svc in @("postgres","ollama")) {
   if ($old.services.$svc.image -ne $next.services.$svc.image) { throw "Infrastructure image changed ($svc); manual compatibility review required." }
@@ -64,7 +62,7 @@ try {
   D compose cp postgres:/tmp/rag-update.dump (Join-Path $backup database.dump)
   D compose exec -T postgres rm /tmp/rag-update.dump
   D compose run --rm --no-deps --no-build --pull never --user 0 -v "${backup}:/backup" --entrypoint tar app -C /data/documents -cf /backup/documents.tar .
-  Copy-Item (Join-Path $stage docker-compose.yml),(Join-Path $stage docker-compose.cpu.yml),(Join-Path $stage .env) $Root -Force
+  Copy-Item (Join-Path $stage docker-compose.yml),(Join-Path $stage docker-compose.cpu.yml) $Root -Force
   $compose = @("compose","-f","docker-compose.yml")
   if ($CpuOnly) { $compose += @("-f","docker-compose.cpu.yml") }
   D @compose up -d --no-build --pull never --force-recreate migrate
