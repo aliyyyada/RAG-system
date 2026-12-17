@@ -173,12 +173,14 @@ class Okpd2(Base):
 
 
 class CheckRun(Base):
-    """Одна проверка пакета. Живёт, пока жива сессия входа пользователя (и не дольше простоя)."""
+    """Владелец — пользователь или пакет АРМ. Для АРМ срок хранения задаётся отдельно."""
 
     __tablename__ = "check_runs"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    package_id: Mapped[int | None] = mapped_column(BigInteger)
+    request_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     session_id: Mapped[Any | None] = mapped_column(UUID(as_uuid=True))
     # queued → running → done | error | cancelled
     status: Mapped[str] = mapped_column(String(16), server_default=text("'queued'"))
@@ -208,6 +210,7 @@ class CheckFile(Base):
     path: Mapped[str] = mapped_column(Text)
     size: Mapped[int] = mapped_column(BigInteger)
     role: Mapped[str] = mapped_column(String(16))
+    external_meta: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     role_detected: Mapped[str | None] = mapped_column(String(16))
     is_winner: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     parse_status: Mapped[str] = mapped_column(String(16), server_default=text("'queued'"))

@@ -41,6 +41,13 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 
 echo "==> Сборка образов app/worker/proxy"
 docker compose build --pull app
+# Драйвер нужен и worker, и API диагностики. Проверяем общий образ до переноса.
+if [[ "${EPOZ_ACCEPT_ODBC_EULA:-N}" == Y ]]; then
+  docker compose run --rm --no-deps -T --entrypoint python app -c 'import pyodbc; assert "ODBC Driver 18 for SQL Server" in pyodbc.drivers()'
+elif [[ "${EPOZ_INTEGRATION_ENABLED:-false}" == true ]]; then
+  echo "Для интеграции требуется сборка с EPOZ_ACCEPT_ODBC_EULA=Y" >&2
+  exit 1
+fi
 docker compose build --pull proxy
 
 echo "==> Загрузка сторонних образов"

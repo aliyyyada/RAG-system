@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -68,6 +69,8 @@ class FileData:
     tables: list[list[list[str]]] = field(default_factory=list)
     extracted: dict[str, Any] = field(default_factory=dict)
     source_text: str = ""
+    # У АРМ "other" также служит совместимым значением до подтверждения роли.
+    role_unresolved: bool = False
 
     @property
     def ok(self) -> bool:
@@ -106,11 +109,17 @@ class FileData:
 async def _collection(session: AsyncSession) -> Collection:
     coll = await session.scalar(select(Collection).where(Collection.name == COLLECTION_NAME))
     if coll is None:
-        coll = Collection(
-            name=COLLECTION_NAME, kind="topic", description="Служебная: пакеты проверок ЕПоЗ"
+        # Два worker могут одновременно принять первые пакеты на новой базе.
+        await session.execute(
+            insert(Collection)
+            .values(
+                name=COLLECTION_NAME, kind="topic", description="Служебная: пакеты проверок ЕПоЗ"
+            )
+            .on_conflict_do_nothing(index_elements=["name"])
         )
-        session.add(coll)
-        await session.flush()
+        coll = (
+            await session.scalars(select(Collection).where(Collection.name == COLLECTION_NAME))
+        ).one()
     return coll
 
 
@@ -202,6 +211,7 @@ async def load_files(session: AsyncSession, run: CheckRun) -> list[FileData]:
             ocr_pages=cf.ocr_pages,
             pages=cf.pages,
             extracted=dict(cf.extracted or {}),
+            role_unresolved=cf.external_meta is not None and not cf.role_detected,
         )
         if cf.document_id is not None:
             chunks = list(

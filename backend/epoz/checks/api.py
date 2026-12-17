@@ -36,7 +36,7 @@ from app.auth.service import write_audit
 from app.ingest.files import EXTENSIONS, detect_type
 from app.models import Document, DocumentFile
 from epoz import loader
-from epoz.checks import runner, service
+from epoz.checks import integration, runner, service
 from epoz.checks.customer_data import PROFILE, criterion_number
 from epoz.checks.export import build_report
 from epoz.checks.roles import ROLES, guess_role
@@ -266,6 +266,15 @@ async def download_report(run_id: int, principal: CheckUser, session: SessionDep
     run = await _own_run(session, principal, run_id)
     if run.session_id != principal.session_id:
         raise _err(404, "not_found", "Отчёт не найден")
+    return await _report(run, session)
+
+
+@integration.router.get("/runs/{run_id}/report.xlsx")
+async def external_download_report(run: integration.RunDep, session: SessionDep) -> Response:
+    return await _report(run, session)
+
+
+async def _report(run: CheckRun, session: SessionDep) -> Response:
     data = await service.serialize_run(session, run)
     await service.touch(session, run.id)
     await session.commit()
@@ -273,7 +282,7 @@ async def download_report(run_id: int, principal: CheckUser, session: SessionDep
         await asyncio.to_thread(build_report, data),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="epoz-{run_id}.xlsx"',
+            "Content-Disposition": f'attachment; filename="epoz-{run.id}.xlsx"',
             "Cache-Control": "private, no-store",
         },
     )
@@ -284,8 +293,23 @@ async def preview_file(
     run_id: int, file_id: int, principal: CheckUser, session: SessionDep, response: Response
 ) -> dict[str, str]:
     run = await _own_run(session, principal, run_id)
+    if run.session_id != principal.session_id:
+        raise _err(404, "not_found", "Файл проверки не найден")
+    return await _text(run, file_id, session, response)
+
+
+@integration.router.get("/runs/{run_id}/files/{file_id}/text")
+async def external_preview_file(
+    run: integration.RunDep, file_id: int, session: SessionDep, response: Response
+) -> dict[str, str]:
+    return await _text(run, file_id, session, response)
+
+
+async def _text(
+    run: CheckRun, file_id: int, session: SessionDep, response: Response
+) -> dict[str, str]:
     file = await session.get(CheckFile, file_id)
-    if file is None or file.run_id != run.id or run.session_id != principal.session_id:
+    if file is None or file.run_id != run.id:
         raise _err(404, "not_found", "Файл проверки не найден")
     text = await session.scalar(
         select(DocumentFile.text)
@@ -303,8 +327,23 @@ async def download_file(
     run_id: int, file_id: int, principal: CheckUser, session: SessionDep, settings: SettingsDep
 ) -> FileResponse:
     run = await _own_run(session, principal, run_id)
+    if run.session_id != principal.session_id:
+        raise _err(404, "not_found", "Файл проверки не найден")
+    return await _file(run, file_id, session, settings)
+
+
+@integration.router.get("/runs/{run_id}/files/{file_id}")
+async def external_download_file(
+    run: integration.RunDep, file_id: int, session: SessionDep, settings: SettingsDep
+) -> FileResponse:
+    return await _file(run, file_id, session, settings)
+
+
+async def _file(
+    run: CheckRun, file_id: int, session: SessionDep, settings: SettingsDep
+) -> FileResponse:
     file = await session.get(CheckFile, file_id)
-    if file is None or file.run_id != run.id or run.session_id != principal.session_id:
+    if file is None or file.run_id != run.id:
         raise _err(404, "not_found", "Файл проверки не найден")
     path = Path(file.path)
     if path.parent != service.run_dir(settings, run.id) or not await asyncio.to_thread(
@@ -402,7 +441,35 @@ async def preview_pdf_page(
     response: Response,
     quote: Annotated[str, Body(embed=True, max_length=4000)] = "",
 ) -> dict[str, Any]:
-    original = await download_file(run_id, file_id, principal, session, settings)
+    run = await _own_run(session, principal, run_id)
+    if run.session_id != principal.session_id:
+        raise _err(404, "not_found", "Файл проверки не найден")
+    return await _page(run, file_id, number, session, settings, response, quote)
+
+
+@integration.router.post("/runs/{run_id}/files/{file_id}/page/{number}")
+async def external_preview_pdf_page(
+    run: integration.RunDep,
+    file_id: int,
+    number: int,
+    session: SessionDep,
+    settings: SettingsDep,
+    response: Response,
+    quote: Annotated[str, Body(embed=True, max_length=4000)] = "",
+) -> dict[str, Any]:
+    return await _page(run, file_id, number, session, settings, response, quote)
+
+
+async def _page(
+    run: CheckRun,
+    file_id: int,
+    number: int,
+    session: SessionDep,
+    settings: SettingsDep,
+    response: Response,
+    quote: Annotated[str, Body(embed=True, max_length=4000)] = "",
+) -> dict[str, Any]:
+    original = await _file(run, file_id, session, settings)
     path = Path(original.path)
     if path.suffix.casefold() != ".pdf" or number < 1:
         raise _err(404, "not_found", "Страница PDF не найдена")

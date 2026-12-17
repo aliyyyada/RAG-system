@@ -119,6 +119,7 @@ async def _schedule_tick(settings: Settings) -> None:
             links = await graph_rules.backfill_tick(session)
             extracts = await graph_extract.backfill_tick(session)
             await graph_extract.cleanup_orphans(session)
+            await epoz_service.recover_external(session, settings)
             gone = await epoz_service.cleanup_expired(session, settings)
             contra = await contra_scan.backfill_tick(session)
         if planned:

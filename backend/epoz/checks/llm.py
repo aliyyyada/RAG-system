@@ -60,7 +60,7 @@ async def ask_json(
             stats,
         )
     except OllamaError as exc:
-        log.warning("Проверка ЕПоЗ: модель не ответила: %s", exc)
+        log.warning("Проверка ЕПоЗ: модель не ответила: %s", type(exc).__name__)
         return None, 0, {}
     finally:
         await queue.leave()

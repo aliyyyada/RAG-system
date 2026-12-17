@@ -1,0 +1,118 @@
+# АРМ «Договор» → проверка ЕПОЗ
+
+Кнопка «Проверить по ЕПОЗ» запускает один POST. Получив HTTP 202, откройте значение поля `url` целиком в системном браузере. Дальше браузер сам показывает этапы, документы и результаты. Ожидать получения файлов в АРМ не требуется.
+
+## Контракт сервера АРМ
+
+Используйте доверенный HTTPS-адрес предприятия. Замените домен примера. Серверный посредник должен аутентифицировать сотрудника, проверить его право видеть пакет и закрытые цитаты ЕПОЗ, а затем сам добавить постоянный токен. Установленный на рабочих местах EXE нельзя считать защищённым хранилищем. Не встраивайте токен в EXE, браузер, URL или журналы. Проверяйте сертификат и не пересылайте Authorization при перенаправлениях.
+
+```http
+POST /api/checks/integration/launch HTTP/1.1
+Host: epoz.example.kz
+Content-Type: application/json
+Authorization: Bearer <секрет из хранилища сервера>
+Idempotency-Key: 53d6c760-89d1-4cc7-8461-b3353142d0e7
+
+{"package_id":71261}
+```
+
+Обязательно только целое `package_id` от 1 до 2147483647. Необязательные поля верхнего уровня — строка `external_user_id` (до 200 символов, для учёта), `procurement_type` (`sole_supplier` или `competitive`), строки `procurement_basis`, `winner_name` и положительный `winner` (внешний id документа КП). Передавайте только подтверждённые параметры. Имя пользователя не предоставляет прав.
+
+```json
+{"package_id":71261,"run_id":125,"status":"queued","url":"https://epoz.example.kz/epoz/integration/open#ticket=ONE_TIME_TICKET"}
+```
+
+Генерируйте новый случайный UUID на каждое намеренное нажатие. Сохраните тот же необязательный Idempotency-Key при сетевом повторе с тем же телом. Пока проверка хранится в ЕПОЗ, повтор вернёт её текущий статус и новую одноразовую ссылку. Без ключа каждый запрос независим. Не журналируйте ответ и не передавайте ссылку сервисам предпросмотра. Проверьте HTTPS и точный домен перед открытием. Сохраните часть после `#`, она не попадает в HTTP access log. Ссылка действует 120 секунд по умолчанию. После обмена обновление страницы работает в том же браузере до истечения сессии.
+
+## Примеры для доверенного узла
+
+В curl для одного нового запроса (повторяйте с сохранённым KEY). Не включайте трассировку.
+
+```bash
+KEY=$(uuidgen)
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer $EPOZ_INTEGRATION_TOKEN" \
+  -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' \
+  --data '{"package_id":71261}' https://epoz.example.kz/api/checks/integration/launch
+```
+
+PowerShell на доверенном тестовом компьютере с временно предоставленным секретом.
+
+```powershell
+$base = 'https://epoz.example.kz'
+$headers = @{ Authorization = "Bearer $env:EPOZ_INTEGRATION_TOKEN"
+              'Idempotency-Key' = [guid]::NewGuid().ToString() }
+$r = Invoke-RestMethod -Method Post -Uri "$base/api/checks/integration/launch" -Headers $headers -ContentType 'application/json' -Body '{"package_id":71261}' -MaximumRedirection 0
+if ($r.url.StartsWith("$base/epoz/integration/open#ticket=")) { Start-Process $r.url }
+```
+
+Delphi 11+ для Windows, стандартные RTL и WinAPI. Пример для доверенного стенда. Для настольного клиента в промышленной среде вызывайте свой посредник с аутентификацией сотрудника. Перенесите добавление Bearer на сервер. HTTP-вызов выполняйте вне потока интерфейса.
+
+```pascal
+uses System.SysUtils, System.Classes, System.JSON, System.Net.HttpClient,
+     Winapi.Windows, Winapi.ShellAPI;
+
+procedure CheckPackage(Id: Integer; const Token, RequestId: string);
+const Base = 'https://epoz.example.kz';
+var C: THTTPClient; Body: TStringStream; R: IHTTPResponse;
+    J: TJSONValue; Link: string;
+begin
+  C := THTTPClient.Create;
+  try
+    C.HandleRedirects := False;
+    C.ConnectionTimeout := 10000;
+    C.ResponseTimeout := 30000;
+    C.CustomHeaders['Authorization'] := 'Bearer ' + Token;
+    C.CustomHeaders['Idempotency-Key'] := RequestId;
+    C.ContentType := 'application/json';
+    Body := TStringStream.Create(Format('{"package_id":%d}', [Id]), TEncoding.UTF8);
+    try
+      R := C.Post(Base + '/api/checks/integration/launch', Body);
+    finally
+      Body.Free;
+    end;
+    if R.StatusCode <> 202 then
+      raise Exception.CreateFmt('HTTP %d', [R.StatusCode]);
+    J := TJSONObject.ParseJSONValue(R.ContentAsString(TEncoding.UTF8));
+    try
+      if not (J is TJSONObject) then raise Exception.Create('Invalid JSON');
+      Link := J.GetValue<string>('url');
+      if not Link.StartsWith(Base + '/epoz/integration/open#ticket=') then
+        raise Exception.Create('Invalid URL');
+      if ShellExecute(0, 'open', PChar(Link), nil, nil, SW_SHOWNORMAL) <= 32 then
+        raise Exception.Create('Browser unavailable');
+    finally
+      J.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+```
+
+## Ошибки и маршруты
+
+Коды 401 означают неверный токен или погашенную/просроченную ссылку, 403 — функция, диагностика или цитаты запрещены, 404 — ресурс недоступен с этой сессией, 409 — нет редакции или конфликт ключа, 422 — ошибка параметров, 429 — повторить через минуту, 502 — ошибка диагностики SQL, 503 — неполная конфигурация. При 5xx и сетевых сбоях повторяйте запуск с прежним ключом. После 202 ошибки источника и обработки отображаются внутри проверки.
+
+Все пути ниже относительно `/api/checks/integration`. Для сервера доступны POST `/launch` и, при отдельном разрешении, POST `/packages/71261/inspect`. Диагностика синхронно вызывает процедуру и возвращает только метаданные документов. Лимиты на установку за минуту — 60 серверных запросов, из них до 5 диагностических, 240 обменов и 120 неверных авторизаций.
+
+Браузер отправляет POST `/exchange` с JSON `{"ticket":"…"}`. Получает `run_id` и Secure HttpOnly SameSite=Strict cookie с путём конкретной проверки. Все последующие пути относительно `/runs/{run_id}` требуют этой cookie.
+
+| Метод и суффикс | Результат |
+| --- | --- |
+| GET без суффикса | Состояние, документы, критерии, доказательства и цитаты |
+| GET /files/{file_id} | Оригинал |
+| GET /files/{file_id}/text | Извлечённый текст |
+| POST /files/{file_id}/page/{number} | PNG страницы PDF с 1, тело `{"quote":""}` |
+| GET /report.xlsx | Отчёт Excel |
+
+Этапы `stage` проходят от queued через documents_loading, documents_loaded, extracting, classifying и processing до completed или failed. Сохраняется стандартное поле status (queued, running, done, error). При incomplete=true обязательно проверьте список файлов. Роль без подтверждения имеет role_detected=null. Совпадение цитаты с текстом не гарантирует верной интерпретации.
+
+## Настройка ЕПОЗ
+
+1. На машине сборки согласуйте Microsoft EULA и в локальном .env задайте EPOZ_ACCEPT_ODBC_EULA=Y перед сборкой общего образа app/worker (Debian 12). По умолчанию N, образ без драйвера. Изменение флага на уже установленном сервере требует пересборки. Для офлайн-сервера соберите полный пакет через `bash scripts/offline/build-bundle.sh` и установите по docs/install-offline.md. Обновления только исходного кода на старом образе недостаточно. В офлайне драйвер, unixODBC, pyodbc и OCR уже находятся в образе.
+2. Заполните обычный .env по .env.example. Установите EPOZ_INTEGRATION_ENABLED=true, EPOZ_INTEGRATION_PUBLIC_URL=https://epoz.example.kz (только origin), EPOZ_INTEGRATION_TOKEN (случайный секрет не менее 32 байт), EPOZ_USE_LLM=true. Только после согласования доступа к закрытым пунктам задайте EPOZ_INTEGRATION_ALLOW_QUOTES=true. Для диагностики временно включайте EPOZ_INTEGRATION_INSPECT=true. Обновляйте токен согласованно на сервере-посреднике и в .env с пересозданием контейнеров.
+3. Задайте EPOZ_MSSQL_CONNECTION_STRING в одинарных кавычках одной строкой. Шаблон `DRIVER={ODBC Driver 18 for SQL Server};SERVER=<dns>;DATABASE=factory;UID=<login>;PWD=<secret>;Encrypt=yes;TrustServerCertificate=no;`. Установите доверенный CA в образ, разрешите сетевое соединение из worker и для диагностики из app. Учётной записи нужны подключение к factory и EXECUTE на указанную процедуру. Согласуйте с DBA, что id_dokum совпадает с ID пакета, id уникален и возврат 0 означает успех. Пустая выдача и ненулевой код прекращают обработку.
+4. Таймауты EPOZ_MSSQL_CONNECT_TIMEOUT=10 и EPOZ_MSSQL_QUERY_TIMEOUT=60 заданы в секундах. Сроки EPOZ_INTEGRATION_TICKET_TTL_SECONDS=120, EPOZ_INTEGRATION_SESSION_TTL_SECONDS=86400. Лимиты CHECK_MAX_FILES=20, CHECK_MAX_FILE_MB=100 и EPOZ_INTEGRATION_MAX_MB=300. Драйвер получает один BLOB целиком до проверки его размера. Для жёсткого предела памяти ограничьте размер и на стороне процедуры.
+5. Для сетевой установки запустите `docker compose up -d --build` из корня проекта с настроенными сертификатами. Контейнер migrate применит 0014. Проверьте `docker compose ps`, активную редакцию ЕПОЗ и доступность локальной модели Ollama. После запуска примера сравните документы с АРМ. Для 71261 ожидались шесть PDF. Убедитесь в правильности ролей, победителя и цитат.
+6. Работает штатный планировщик worker. После завершения записи хранятся минимум срок сессии с последней активности и до истечения разрешений. Перед откатом на 0013 остановите новые запуски и дождитесь очистки интеграционных проверок. Миграция намеренно откажется от отката при наличии таких записей.

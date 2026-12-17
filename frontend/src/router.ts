@@ -41,6 +41,7 @@ export const ADMIN_SECTIONS = [
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
+    { path: '/epoz/integration/open', name: 'epoz-integration', component: () => import('@/pages/epoz/EpozCheckPage.vue'), meta: { bare: true, title: 'Проверка ЕПоЗ' } },
     { path: '/login', name: 'login', component: () => import('@/pages/LoginPage.vue'), meta: { bare: true, title: 'Вход' } },
     { path: '/', name: 'search', component: () => import('@/pages/SearchPage.vue'), meta: { permissions: ['search.common'], title: 'Поиск' } },
     { path: '/documents', name: 'documents', component: () => import('@/pages/DocumentsPage.vue'), meta: { permissions: ['search.common', 'documents.view'], title: 'Документы' } },
@@ -86,6 +87,7 @@ function firstAdminSection(): RouteLocationRaw {
 }
 
 router.beforeEach(async (to) => {
+  if (to.name === 'epoz-integration') return true
   const auth = useAuthStore()
   await auth.bootstrap()
   if (to.name === 'login') {

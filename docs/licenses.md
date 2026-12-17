@@ -23,6 +23,8 @@
 | Python (образ `python:3.12-slim`) | PSF License (permissive) | ✅ |
 | Docker Engine | Apache-2.0 | ✅ |
 | Docker Desktop | Проприетарная, платная для крупных компаний | ⚠️ см. open-questions #2 |
+| Microsoft ODBC Driver 18 for SQL Server | Проприетарная Microsoft EULA | Только сборка АРМ с EPOZ_ACCEPT_ODBC_EULA=Y. Согласуйте условия использования и переноса образа до сборки |
+| unixODBC | LGPL (библиотеки), GPL (утилиты) | Системные пакеты Debian в сборке АРМ |
 | Tesseract OCR (этап 2) | Apache-2.0 | ✅ |
 | bge-reranker-v2-m3 (BAAI, реранкер, этап 4) | Apache-2.0 | ✅ |
 | torch, transformers (только экспорт реранкера в ONNX на машине с интернетом, в пакет не входят) | BSD-3 / Apache-2.0 | ✅ |
@@ -45,6 +47,7 @@
 | Pillow | MIT-CMU (HPND, permissive) | Картинки для OCR |
 | python-docx, lxml | MIT / BSD-3 | Разбор DOCX |
 | cryptography, charset-normalizer | Apache-2.0 или BSD / MIT | Зависимости pdfminer.six (зашифрованные PDF, кодировки) |
+| pyodbc | MIT | Интерфейс ODBC для пакетов АРМ «Договор» |
 | python-tds (pytds) | MIT | Подключение к MS SQL Server — источнику документов. Чистый Python: не нужен ODBC-драйвер Microsoft (msodbcsql, проприетарная лицензия) и сборка на заводе. pymssql не берём: LGPL |
 | olefile | BSD-2 | Чтение контейнера OLE старых файлов Word (.doc); сам текст и таблицы разбирает наш код по открытой спецификации [MS-DOC]. LibreOffice для конвертации не берём: большой образ и MPL-2.0 |
 | openpyxl, et_xmlfile | MIT | Чтение справочника ОКПД2 из Excel (загрузка в админке); проверка ЕПоЗ |

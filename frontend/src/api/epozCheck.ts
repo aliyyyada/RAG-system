@@ -48,6 +48,8 @@ export interface CheckResult {
 }
 
 export interface CheckFile {
+  format?: string
+  classification?: { reason: string; evidence: string[] }
   id: number
   name: string
   role: string
@@ -63,6 +65,8 @@ export interface CheckFile {
 }
 
 export interface CheckRun {
+  package_id?: number
+  incomplete?: boolean
   id: number
   status: 'queued' | 'running' | 'done' | 'error' | 'cancelled'
   created_at: string
@@ -81,7 +85,12 @@ export interface CheckRun {
   counts: Record<CheckStatus | 'pending', number>
 }
 
+export const integrated = () => window.location.pathname === '/epoz/integration/open'
+const runs = () => integrated() ? '/checks/integration/runs' : '/checks'
+
 export const checkApi = {
+  exchange: (ticket: string) => api<{ run_id: number }>('/checks/integration/exchange', { method: 'POST', body: { ticket } }),
+  external: (id: number) => api<CheckRun>(`/checks/integration/runs/${id}`),
   config: () => api<CheckConfig>('/checks/config'),
   guessRoles: (names: string[]) => {
     const form = new FormData()
@@ -90,13 +99,13 @@ export const checkApi = {
   },
   start: (form: FormData) => api<CheckRun>('/checks', { form }),
   current: () => api<{ run: CheckRun | null }>('/checks/current'),
-  preview: (runId: number, fileId: number) => api<{ text: string }>(`/checks/${runId}/files/${fileId}/text`),
+  preview: (runId: number, fileId: number) => api<{ text: string }>(`${runs()}/${runId}/files/${fileId}/text`),
   pdfPage: (runId: number, fileId: number, page: number, quote: string) =>
-    api<{ image: string; highlighted: boolean }>(`/checks/${runId}/files/${fileId}/page/${page}`, {
+    api<{ image: string; highlighted: boolean }>(`${runs()}/${runId}/files/${fileId}/page/${page}`, {
       method: 'POST', body: { quote },
     }),
-  exportReport: (runId: number) => downloadFile(`/checks/${runId}/report.xlsx`, `epoz-${runId}.xlsx`),
+  exportReport: (runId: number) => downloadFile(`${runs()}/${runId}/report.xlsx`, `epoz-${runId}.xlsx`),
   download: (runId: number, fileId: number, filename: string) =>
-    downloadFile(`/checks/${runId}/files/${fileId}`, filename),
+    downloadFile(`${runs()}/${runId}/files/${fileId}`, filename),
   clear: (id: number) => api<void>(`/checks/${id}`, { method: 'DELETE' }),
 }

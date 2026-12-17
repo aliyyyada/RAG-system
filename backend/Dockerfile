@@ -12,8 +12,17 @@ WORKDIR /srv/backend
 
 # Tesseract OCR (Apache-2.0) с русским и английским языками — распознавание сканов.
 # Ставится при сборке образа; на заводе образ приходит готовым в офлайн-пакете.
+# Проприетарный драйвер включается только для сборок АРМ после принятия EULA.
+ARG EPOZ_ACCEPT_ODBC_EULA=N
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng \
+    && if [ "$EPOZ_ACCEPT_ODBC_EULA" = Y ]; then \
+       apt-get install -y --no-install-recommends curl ca-certificates unixodbc \
+    && curl -fsSL https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb -o /tmp/ms.deb \
+    && dpkg -i /tmp/ms.deb && apt-get update \
+    && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
+    && odbcinst -q -d -n "ODBC Driver 18 for SQL Server" \
+    && rm -f /tmp/ms.deb || exit 1; fi \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt requirements-nodeps.txt ./

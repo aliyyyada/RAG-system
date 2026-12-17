@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import shutil
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -20,7 +22,7 @@ from app.config import Settings
 from app.worker import queue
 from app.worker.queue import ClaimedJob
 from epoz import loader
-from epoz.checks import pkg, service
+from epoz.checks import classification, external_documents, pkg, service
 from epoz.checks.customer_data import PREFIX, criterion_number
 from epoz.checks.customer_rules import evaluate
 from epoz.checks.extract import extract_file
@@ -64,6 +66,116 @@ async def handle_check_run(
     job: ClaimedJob, settings: Settings, sm: async_sessionmaker[AsyncSession]
 ) -> None:
     run_id = int(job.payload["run_id"])
+    async with sm() as guard, guard.begin():
+        package = await guard.scalar(select(CheckRun.package_id).where(CheckRun.id == run_id))
+        if package is not None:
+            # Блокировка освобождается PostgreSQL и при аварийном завершении worker.
+            await guard.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:k,0))"),
+                {"k": f"epoz:{run_id}"},
+            )
+            try:
+                await _external(job, settings, sm, run_id, package)
+            except Exception as exc:
+                message = (
+                    str(exc)
+                    if isinstance(exc, external_documents.PackageError)
+                    else "Ошибка фоновой обработки пакета"
+                )
+                async with sm() as s, s.begin():
+                    run = await s.get(CheckRun, run_id)
+                    if run and run.status != "done":
+                        run.status = "error"
+                        run.progress = {"stage": "failed"}
+                        run.finished_at = run.last_activity_at = datetime.now(UTC)
+                        run.error = message
+                raise RuntimeError(message) from None
+            return
+    await _process(job, settings, sm, run_id, False)
+
+
+async def _external(
+    job: ClaimedJob,
+    settings: Settings,
+    sm: async_sessionmaker[AsyncSession],
+    run_id: int,
+    package: int,
+) -> None:
+    async with sm() as s, s.begin():
+        run = await s.get(CheckRun, run_id)
+        if not run or run.status not in ("queued", "running"):
+            return
+        if not settings.epoz_integration_enabled or not settings.epoz_integration_allow_quotes:
+            raise external_documents.PackageError("Интеграция или доступ к ЕПОЗ отключены")
+        loaded = await s.scalar(select(CheckFile.id).where(CheckFile.run_id == run_id).limit(1))
+        run.status = "running"
+        run.progress = {"stage": "documents_loaded" if loaded else "documents_loading"}
+    if not loaded:
+        folder = service.run_dir(settings, run_id)
+        await asyncio.to_thread(shutil.rmtree, folder, True)
+        rows = await asyncio.to_thread(external_documents.fetch, settings, package, folder)
+        async with sm() as s, s.begin():
+            s.add_all(CheckFile(run_id=run_id, **row) for row in rows)
+        await _progress(sm, run_id, job.id, stage="documents_loaded")
+    await _process(job, settings, sm, run_id, True)
+
+
+async def _classify(
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    job: ClaimedJob,
+    run_id: int,
+    files: list[pkg.FileData],
+) -> None:
+    await _progress(sm, run_id, job.id, stage="classifying", done=0)
+    records = []
+    for i, fd in enumerate(files):
+        async with sm() as s, s.begin():
+            cf = await s.get(CheckFile, fd.id)
+            meta = dict(cf.external_meta)
+            if fd.parse_status == "done" and not fd.ok:
+                fd.parse_status = cf.parse_status = "error"
+                fd.parse_error = cf.parse_error = "Нет текста после распознавания"
+            if "classification" in meta:
+                decision = classification.Decision.model_validate(meta["classification"])
+            else:
+                decision = await classification.classify(settings, fd)
+                meta["classification"] = decision.model_dump()
+                cf.external_meta = meta
+            fd.role = cf.role = decision.role or "other"
+            fd.role_detected = cf.role_detected = decision.role
+            fd.role_unresolved = decision.role is None
+            records.append((meta["external_id"], decision))
+        await _progress(sm, run_id, job.id, done=i + 1)
+    if not any(f.ok for f in files):
+        raise external_documents.PackageError("Не удалось прочитать ни одного документа")
+    async with sm() as s, s.begin():
+        run = await s.get(CheckRun, run_id)
+        run.params = classification.resolve(run.params, records)
+        for fd, (external_id, decision) in zip(files, records, strict=True):
+            fd.is_winner = decision.role == "kp" and external_id == run.params["winner"]
+            fd.extracted = extract_file(fd)
+            for key, value in (
+                ("supplier", decision.supplier_name),
+                ("date", decision.document_date),
+                ("number", decision.document_number),
+            ):
+                if value and not fd.extracted.get(key):
+                    fd.extracted[key] = value
+            await s.execute(
+                update(CheckFile)
+                .where(CheckFile.id == fd.id)
+                .values(is_winner=fd.is_winner, extracted=fd.extracted)
+            )
+
+
+async def _process(
+    job: ClaimedJob,
+    settings: Settings,
+    sm: async_sessionmaker[AsyncSession],
+    run_id: int,
+    external: bool,
+) -> None:
     async with sm() as s, s.begin():
         run = await s.get(CheckRun, run_id)
         if run is None or run.status in ("cancelled", "done"):
@@ -82,7 +194,7 @@ async def handle_check_run(
         ]
         group = (run.params or {}).get("customer_group")
         run.progress = {
-            "stage": "parse",
+            "stage": "extracting" if external else "parse",
             "done": 0,
             "total": len(file_ids),
             "criteria_total": len(criteria),
@@ -96,8 +208,18 @@ async def handle_check_run(
             cf = await s.get(CheckFile, fid)
             if run is None or cf is None:
                 return
-            await pkg.ingest_file(s, settings, run, cf)
-        if not await _progress(sm, run_id, job.id, stage="parse", done=i + 1, current=None):
+            if not external or cf.parse_status == "queued":
+                await pkg.ingest_file(s, settings, run, cf)
+                if external and cf.parse_status == "error":
+                    cf.parse_error = "Ошибка чтения документа или OCR"
+        if not await _progress(
+            sm,
+            run_id,
+            job.id,
+            stage="extracting" if external else "parse",
+            done=i + 1,
+            current=None,
+        ):
             return
 
     # 2. Данные из документов и роль по содержимому
@@ -106,19 +228,28 @@ async def handle_check_run(
         if run is None:
             return
         files = await pkg.load_files(s, run)
-        for fd in files:
-            fd.role_detected = detect_role(fd.text) if fd.ok else None
-            fd.extracted = extract_file(fd)
-            await s.execute(
-                update(CheckFile)
-                .where(CheckFile.id == fd.id)
-                .values(role_detected=fd.role_detected, extracted=fd.extracted)
-            )
-    if not await _progress(sm, run_id, job.id, stage="criteria", done=0):
+        existing = set(
+            await s.scalars(select(CheckResult.criterion_id).where(CheckResult.run_id == run_id))
+        )
+        if not external:
+            for fd in files:
+                fd.role_detected = detect_role(fd.text) if fd.ok else None
+                fd.extracted = extract_file(fd)
+                await s.execute(
+                    update(CheckFile)
+                    .where(CheckFile.id == fd.id)
+                    .values(role_detected=fd.role_detected, extracted=fd.extracted)
+                )
+    if external:
+        await _classify(sm, settings, job, run_id, files)
+    stage = "processing" if external else "criteria"
+    if not await _progress(sm, run_id, job.id, stage=stage, done=len(existing)):
         return
 
     # 3. Критерии: каждый в своей транзакции, результат виден сразу
     for i, crit in enumerate(criteria):
+        if external and crit.id in existing:
+            continue
         rule = RULES.get(crit.code)
         t0 = time.perf_counter()
         async with sm() as s, s.begin():
@@ -134,10 +265,13 @@ async def handle_check_run(
                 else:
                     res = Res("manual", "Для этого критерия ещё нет правила проверки")
             except Exception as exc:  # noqa: BLE001 — один критерий не должен ломать всю проверку
-                log.exception("проверка %s, критерий %s", run_id, crit.code)
+                if not external:
+                    log.exception("проверка %s, критерий %s", run_id, crit.code)
                 res = Res(
                     "manual",
-                    f"Не удалось проверить автоматически ({type(exc).__name__}). Проверьте вручную.",
+                    "Не удалось проверить автоматически. Проверьте вручную."
+                    if external
+                    else f"Не удалось проверить автоматически ({type(exc).__name__}). Проверьте вручную.",
                 )
             s.add(
                 CheckResult(
@@ -155,9 +289,7 @@ async def handle_check_run(
                     ms=res.ms or int((time.perf_counter() - t0) * 1000),
                 )
             )
-        if not await _progress(
-            sm, run_id, job.id, stage="criteria", done=i + 1, current=crit.title
-        ):
+        if not await _progress(sm, run_id, job.id, stage=stage, done=i + 1, current=crit.title):
             return
 
     # 4. Итог
@@ -179,6 +311,12 @@ async def handle_check_run(
         run.summary = {**counts, "seconds": round(time.perf_counter() - t_start)}
         run.status = "done"
         run.finished_at = datetime.now(UTC)
-        run.progress = {**(run.progress or {}), "stage": "done", "current": None}
+        run.progress = {
+            **(run.progress or {}),
+            "stage": "completed" if external else "done",
+            "current": None,
+        }
+        if external:
+            run.last_activity_at = run.finished_at
         ed = await loader.get_active(s)
         run.epoz_edition_id = run.epoz_edition_id or (ed.id if ed else None)

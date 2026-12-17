@@ -31,7 +31,7 @@ const pdf = ref<{ image: string; highlighted: boolean } | null>(null)
 const showText = ref(false)
 const pdfPageNumber = ref(1)
 const zoomed = ref(false)
-const isPdf = computed(() => props.file.name.toLowerCase().endsWith('.pdf'))
+const isPdf = computed(() => props.file.format ? props.file.format === 'pdf' : props.file.name.toLowerCase().endsWith('.pdf'))
 const pdfError = ref(false)
 watch(quote, current => { pdfPageNumber.value = current?.page ?? 1 }, { immediate: true })
 watch([quote, pdfPageNumber], async ([current, pageNumber], _, onCleanup) => {

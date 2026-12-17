@@ -4,12 +4,19 @@ name: rag
 
 x-backend: &backend
   image: ${REGISTRY_PREFIX:-rag}/backend:${APP_VERSION:-dev}
-  build: ./backend
+  build:
+    context: ./backend
+    args:
+      EPOZ_ACCEPT_ODBC_EULA: "${EPOZ_ACCEPT_ODBC_EULA:-N}"
   restart: unless-stopped
+  # Общий .env для API и worker, включая EPOZ_INTEGRATION_* и EPOZ_MSSQL_*.
   env_file: .env
-  environment:
+  environment: &backend-env
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
     OLLAMA_URL: http://ollama:11434
+    EPOZ_INTEGRATION_ENABLED: ${EPOZ_INTEGRATION_ENABLED:-false}
+    EPOZ_INTEGRATION_ALLOW_QUOTES: ${EPOZ_INTEGRATION_ALLOW_QUOTES:-false}
+    EPOZ_INTEGRATION_INSPECT: ${EPOZ_INTEGRATION_INSPECT:-false}
     # Python (glibc) по умолчанию заводит до 8×ядер «арен» памяти и почти не отдаёт их
     # системе: после разбора больших сканов worker остаётся «толстым». 2 арены — заметно
     # меньше расход и рост памяти при той же скорости (docs/performance.md).
@@ -48,6 +55,10 @@ services:
   # Однократная задача: применяет миграции БД и завершается. app и worker ждут её успеха.
   migrate:
     <<: *backend
+    environment: &without-integration-secrets
+      <<: *backend-env
+      EPOZ_INTEGRATION_TOKEN: ""
+      EPOZ_MSSQL_CONNECTION_STRING: ""
     restart: "no"
     command: ["alembic", "upgrade", "head"]
 
@@ -64,6 +75,9 @@ services:
 
   worker:
     <<: *backend
+    environment:
+      <<: *backend-env
+      EPOZ_INTEGRATION_TOKEN: ""
     command: ["python", "-m", "app.worker.main"]
     healthcheck:
       disable: true
@@ -80,6 +94,7 @@ services:
   # Только разработка: запускается, если в .env есть COMPOSE_PROFILES=dev. В prod строку удалить.
   fake-service:
     <<: *backend
+    environment: *without-integration-secrets
     profiles: ["dev"]
     command:
       - uvicorn

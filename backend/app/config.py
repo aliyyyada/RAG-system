@@ -190,6 +190,19 @@ class Settings(BaseSettings):
     contra_pairs_per_job: int = Field(default=10, ge=1, le=500)
 
     # ---------- Проверка ЕПоЗ (backend/epoz) ----------
+    # АРМ «Договор». Разрешение на показ закрытых цитат выдаётся отдельно.
+    epoz_integration_enabled: bool = False
+    epoz_integration_allow_quotes: bool = False
+    epoz_integration_inspect: bool = False
+    epoz_integration_token: SecretStr = SecretStr("")
+    epoz_integration_public_url: str = ""
+    epoz_mssql_connection_string: SecretStr = SecretStr("")
+    epoz_mssql_connect_timeout: int = Field(10, ge=1)
+    epoz_mssql_query_timeout: int = Field(60, ge=1)
+    epoz_integration_ticket_ttl_seconds: int = Field(120, ge=1, le=600)
+    epoz_integration_session_ttl_seconds: int = Field(86400, ge=60)
+    epoz_integration_max_mb: int = Field(300, ge=1)
+
     # Критерии, где нужен смысл (соответствие ТЗ пункту 10.3, предмет договора), используют модель;
     # false — только правила (критерии отвечают «нужна ручная проверка»).
     epoz_use_llm: bool = True

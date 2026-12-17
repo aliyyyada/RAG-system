@@ -52,6 +52,7 @@ def create_app() -> FastAPI:
     app.include_router(graph.router)
     app.include_router(epoz_api.router)
     app.include_router(epoz_api.okpd_router)
+    app.include_router(checks_api.integration.router)
     app.include_router(checks_api.router)
     app.include_router(contradictions.router)
     return app

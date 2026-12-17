@@ -6,7 +6,8 @@ import CheckEvidence from './CheckEvidence.vue'
 import AppDialog from '@/components/ui/AppDialog.vue'
 import FormError from '@/components/ui/FormError.vue'
 import { ApiError } from '@/api/client'
-import { checkApi, type CheckConfig, type CheckResult, type CheckRun, type CheckStatus, type ProcurementType } from '@/api/epozCheck'
+import { useRouter } from 'vue-router'
+import { integrated, checkApi, type CheckConfig, type CheckResult, type CheckRun, type CheckStatus, type ProcurementType } from '@/api/epozCheck'
 import { formatDateTime } from '@/utils/format'
 
 // Проверка закупочного пакета по ЕПоЗ. Пользователь загружает файлы, у каждого видна роль
@@ -17,6 +18,17 @@ interface Row {
   key: number
   file: File
   role: string
+}
+const external = integrated()
+const previewId = ref<number | null>(null)
+const previewFile = computed(() => run.value?.files.find(file => file.id === previewId.value))
+const router = useRouter()
+let runId = 0
+const stages: Record<string, string> = {
+  documents_loading: 'Получение документов из АРМ',
+  documents_loaded: 'Документы получены',
+  extracting: 'Извлечение текста и OCR',
+  classifying: 'Определение ролей документов',
 }
 let seq = 1
 const cfg = ref<CheckConfig | null>(null)
@@ -67,7 +79,11 @@ const stageText = computed(() => {
   if (r.status === 'queued') return 'В очереди на проверку…'
   if (r.status === 'error') return 'Проверка не удалась'
   if (r.status === 'done') return 'Проверка завершена'
-  return r.progress.stage === 'criteria'
+  if (external && r.progress.stage && stages[r.progress.stage]) {
+    const count = ['extracting', 'classifying'].includes(r.progress.stage) ? ` · ${r.progress.done ?? 0} из ${r.files.length}` : ''
+    return stages[r.progress.stage] + count
+  }
+  return r.progress.stage === 'criteria' || r.progress.stage === 'processing'
     ? `Проверяю критерии: ${r.progress.done ?? 0} из ${r.progress.criteria_total ?? r.results.length}${r.progress.current ? ' · ' + r.progress.current : ''}`
     : `Читаю файлы: ${r.progress.done ?? 0} из ${r.files.length} (сканы распознаются дольше)`
 })
@@ -75,9 +91,14 @@ const stageText = computed(() => {
 async function loadRun(announce = false) {
   const prev = run.value?.status
   try {
-    run.value = (await checkApi.current()).run
-    if (announce && prev && prev !== 'done' && run.value?.status === 'done') showResults.value = true
+    run.value = external ? await checkApi.external(runId) : (await checkApi.current()).run
+    if (external) error.value = ''
+    if (((announce && prev) || external) && prev !== 'done' && run.value?.status === 'done') showResults.value = true
   } catch (e) {
+    if (external && e instanceof ApiError && [401, 403, 404].includes(e.status)) {
+      run.value = null
+      showResults.value = false
+    }
     error.value = e instanceof ApiError ? e.message : 'Не удалось получить ход проверки'
   }
 }
@@ -91,9 +112,23 @@ function schedule() {
 
 onMounted(async () => {
   try {
-    cfg.value = await checkApi.config()
+    if (external) {
+      const ticket = new URLSearchParams(location.hash.slice(1)).get('ticket')
+      if (ticket) {
+        await router.replace({ name: 'epoz-integration' })
+        runId = (await checkApi.exchange(ticket)).run_id
+        await router.replace({ name: 'epoz-integration', query: { run: runId } })
+      } else {
+        runId = Number(new URLSearchParams(location.search).get('run'))
+        if (!Number.isSafeInteger(runId) || runId <= 0) {
+          error.value = 'Откройте ссылку из АРМ «Договор»'
+          return
+        }
+      }
+    } else cfg.value = await checkApi.config()
   } catch (e) {
     error.value = e instanceof ApiError ? e.message : 'Не удалось загрузить настройки проверки'
+    if (external) return
   }
   await loadRun()
   if (active.value) schedule()
@@ -264,15 +299,16 @@ async function exportReport(id: number) {
     <div class="page-h">
       <div class="grow">
         <h1>Проверка ЕПоЗ</h1>
-        <p>Загрузите документы закупочного пакета и нажмите «Проверить»: система сверит их с Единым положением о закупке.</p>
+        <p v-if="external">{{ run ? `АРМ «Договор» · Пакет № ${run.package_id} · Документов: ${run.files.length}` : 'АРМ «Договор»' }}</p>
+        <p v-else>Загрузите документы закупочного пакета и нажмите «Проверить»: система сверит их с Единым положением о закупке.</p>
       </div>
     </div>
     <FormError :message="error" style="margin-bottom: 12px" />
 
     <StateBlock v-if="cfg && !cfg.ready" icon="lock" tone="warn" title="Проверка сейчас недоступна" :text="cfg.reason ?? ''" />
 
-    <template v-else-if="cfg">
-      <div class="card" style="margin-bottom: 16px">
+    <template v-else-if="cfg || external">
+      <div v-if="cfg && !external" class="card" style="margin-bottom: 16px">
         <div class="card-h">
           <h3 class="grow">Пакет документов</h3>
           <span class="small muted">Файлы видны только вам и удаляются при выходе из системы</span>
@@ -341,24 +377,36 @@ async function exportReport(id: number) {
           <span class="small muted">{{ formatDateTime(run.created_at) }}</span>
         </div>
         <div class="card-b">
-          <div v-if="run.status !== 'done'" class="progress" style="margin-bottom: 8px"><i :style="{ width: percent + '%' }"></i></div>
-          <div class="small" style="margin-bottom: 12px" data-testid="check-stage">{{ stageText }}<template v-if="run.status !== 'done'"> · {{ percent }}%</template></div>
+          <div v-if="!external && run.status !== 'done'" class="progress" style="margin-bottom: 8px"><i :style="{ width: percent + '%' }"></i></div>
+          <div class="small" style="margin-bottom: 12px" data-testid="check-stage">{{ stageText }}<template v-if="!external && run.status !== 'done'"> · {{ percent }}%</template></div>
           <FormError :message="run.error" />
-          <details class="file-details" :open="run.status !== 'done'">
+          <div v-if="external" class="small">
+            <p>Тип закупки — {{ run.params.procurement_type ? procurementLabels[run.params.procurement_type] : 'не определён' }} · Основание — {{ run.params.procurement_basis || 'не установлено' }} · Победитель — {{ winnerLabel }}</p>
+            <p v-if="run.incomplete" class="badge b-warn">Данные неполные. Проверьте ошибки чтения и роли в списке файлов.</p>
+          </div>
+          <details class="file-details" :open="external || run.status !== 'done'">
             <summary>Обработка файлов</summary>
           <table class="tbl" style="margin-bottom: 14px">
             <thead><tr><th>Файл</th><th>Роль</th><th>Что распознано</th></tr></thead>
             <tbody>
               <tr v-for="f in run.files" :key="f.id">
-                <td>{{ f.name }}<span v-if="f.is_winner" class="badge b-accent" style="margin-left: 6px">победитель</span></td>
+                <td>
+                  <button v-if="external && f.format" type="button" class="btn btn-secondary btn-sm" @click="previewId = previewId === f.id ? null : f.id">{{ f.name }}</button>
+                  <span v-else>{{ f.name }}</span><span v-if="f.is_winner" class="badge b-accent" style="margin-left: 6px">победитель</span></td>
                 <td>
                   {{ f.role_label }}
+                  <details v-if="external && f.classification" class="small">
+                    <summary>Обоснование</summary>{{ f.classification.reason }}
+                    <p v-for="(q,i) in f.classification.evidence" :key="i">{{ q }}</p>
+                  </details>
                   <span v-if="f.role_detected && f.role_detected !== f.role" class="badge b-warn" :title="'По содержимому похоже на: ' + f.role_detected_label">проверьте роль</span>
                 </td>
                 <td class="small">
                   <span v-if="f.parse_status === 'error'" class="badge b-danger">{{ f.parse_error }}</span>
                   <template v-else-if="f.parse_status === 'done'">
                     {{ f.pages ? f.pages + ' стр.' : '' }}<span v-if="f.ocr_pages"> · распознано OCR: {{ f.ocr_pages }}</span>
+                    <span v-if="external && f.data.number"> · № {{ f.data.number }}</span>
+                    <span v-if="external && f.data.date"> · {{ f.data.date }}</span>
                     <span v-if="f.data.supplier"> · {{ f.data.supplier }}</span>
                     <span v-if="f.data.inn"> · ИНН {{ f.data.inn }}</span>
                     <span v-if="f.data.total"> · итого {{ f.data.total }}</span>
@@ -368,11 +416,12 @@ async function exportReport(id: number) {
               </tr>
             </tbody>
           </table>
+            <CheckEvidence v-if="external && previewFile" :key="previewFile.id" :run-id="run.id" :file="previewFile" :quotes="[]" />
           </details>
           <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center">
             <button class="btn btn-primary" type="button" data-testid="check-open" :disabled="!run.results.some((r) => r.status)" @click="showResults = true">Показать результат</button>
             <span class="grow"></span>
-            <button class="btn btn-secondary btn-sm" type="button" :disabled="busy" @click="clear">Очистить данные</button>
+            <button v-if="!external" class="btn btn-secondary btn-sm" type="button" :disabled="busy" @click="clear">Очистить данные</button>
           </div>
         </div>
       </div>
@@ -380,6 +429,7 @@ async function exportReport(id: number) {
 
     <AppDialog v-if="run" v-model:open="showResults" title="Результат проверки" description="Итоги по критериям и документы с доказательствами" width="min(1440px, 96vw)">
       <div data-testid="check-result">
+        <p v-if="run.incomplete" class="badge b-warn">Проверка неполная. Не все файлы прочитаны или классифицированы.</p>
         <div class="report-header">
           <dl class="report-meta small">
             <div><dt class="muted">Победитель</dt><dd>{{ winnerLabel }}</dd></div>

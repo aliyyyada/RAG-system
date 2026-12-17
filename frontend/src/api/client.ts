@@ -97,6 +97,7 @@ type RequestInit = {
 
 /** Запрос с access-токеном; при 401 один раз обновляет сессию и повторяет. */
 async function request(path: string, init: RequestInit, accept = 'application/json'): Promise<Response> {
+  const external = path.startsWith('/checks/integration/')
   const url = new URL('/api' + path, window.location.origin)
   for (const [k, v] of Object.entries(init.query ?? {})) {
     if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v))
@@ -105,7 +106,7 @@ async function request(path: string, init: RequestInit, accept = 'application/js
   const send = () => {
     const headers: Record<string, string> = { Accept: accept }
     if (init.body !== undefined) headers['Content-Type'] = 'application/json'
-    if (accessToken) headers.Authorization = `Bearer ${accessToken}`
+    if (!external && accessToken) headers.Authorization = `Bearer ${accessToken}`
     // FormData (загрузка файла): Content-Type с границей частей браузер ставит сам.
     const body = init.form ?? (init.body === undefined ? undefined : JSON.stringify(init.body))
     return fetch(url, {
@@ -118,7 +119,7 @@ async function request(path: string, init: RequestInit, accept = 'application/js
   }
 
   let res = await send()
-  if (res.status === 401 && accessToken) {
+  if (!external && res.status === 401 && accessToken) {
     const tokens = await refreshSession()
     if (tokens) {
       res = await send()

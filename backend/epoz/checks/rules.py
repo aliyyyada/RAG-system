@@ -107,6 +107,8 @@ class Ctx:
         marked = [f for f in kps if f.is_winner]
         if marked:
             return marked[0]
+        if getattr(self.run, "package_id", None):
+            return None
         return kps[0] if len(kps) == 1 else None
 
     async def cite(self, refs: list[tuple[str, str]], limit: int = 600) -> list[dict[str, Any]]:

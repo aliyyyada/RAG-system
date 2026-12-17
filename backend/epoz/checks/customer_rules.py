@@ -73,6 +73,10 @@ def _available(ctx: Ctx, res: Res) -> None:
     ]
 
 
+def _unresolved(file: FileData) -> bool:
+    return not file.ok or file.role_unresolved
+
+
 def _missing(ctx: Ctx, res: Res, label: str, note: str, required: bool = False) -> None:
     _available(ctx, res)
     unresolved = any(not f.ok or f.role == "other" for f in ctx.files)
@@ -143,7 +147,7 @@ def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
     if not sources:
         if unresolved:
             return
-        status = INSUFFICIENT if any(not f.ok for f in ctx.files) else NOT_REQUIRED
+        status = INSUFFICIENT if any(_unresolved(f) for f in ctx.files) else NOT_REQUIRED
         res.add(
             "Реквизиты поставщика",
             status,
@@ -369,11 +373,11 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
                 _evidence(res, proof_file, clean_text(excerpt)),
             )
         elif is_soz:
-            unreadable = [file.name for file in ctx.files if not file.ok]
+            unreadable = [file.name for file in ctx.files if _unresolved(file)]
             res.add(
                 f"{label} №{number}",
                 INSUFFICIENT if unreadable else FAIL,
-                "Номер не найден в прочитанных файлах. Не удалось прочитать: "
+                "Номер не найден. Не удалось прочитать или классифицировать: "
                 + ", ".join(unreadable)
                 + "."
                 if unreadable
@@ -383,7 +387,10 @@ def _note_result(ctx: Ctx, res: Res, note: FileData | None, competition: FileDat
             if not unreadable:
                 res.summary = f"СоЗ №{number} указан в перечне приложений, но отсутствует в пакете."
         else:
-            absent = all(file.ok for file in ctx.files) and _find_request(ctx, note) is None
+            absent = (
+                all(not _unresolved(file) for file in ctx.files)
+                and _find_request(ctx, note) is None
+            )
             res.add(
                 f"{label} №{number}",
                 FAIL if absent else INSUFFICIENT,
@@ -945,7 +952,9 @@ def _check_legal_memo(
         res.add(
             "Согласование формы", OK, "Проверяемые условия договора соответствуют полученной форме."
         )
-    elif assessment.status == FAIL and all(file.ok and not file.scanned for file in ctx.files):
+    elif assessment.status == FAIL and all(
+        not _unresolved(file) and not file.scanned for file in ctx.files
+    ):
         for item in assessment.items:
             if item["status"] == FAIL:
                 res.add(item["label"], FAIL, item.get("note", ""), item.get("quote"))
@@ -2861,7 +2870,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
     elif code in {"6.1", "6.2"}:
         found = _find_request(ctx, note)
         if found is None:
-            unreadable = any(not f.ok for f in ctx.files)
+            unreadable = any(_unresolved(f) for f in ctx.files)
             attachments = _match(DECLARED_ATTACHMENTS, note.text) if note else None
             declared = attachments and _match(REQUEST_TITLE, attachments[1])
             res.add(
@@ -2871,7 +2880,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
                 else FAIL
                 if declared and code == "6.1"
                 else NOT_REQUIRED,
-                "В прочитанных файлах запрос не найден. Часть файлов не удалось прочитать."
+                "В прочитанных файлах запрос не найден. Часть файлов не удалось прочитать или классифицировать."
                 if unreadable
                 else "Запрос указан в перечне приложений, но отсутствует в пакете."
                 if declared and code == "6.1"

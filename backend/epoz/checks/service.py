@@ -98,12 +98,28 @@ async def cleanup_expired(session: AsyncSession, settings: Settings) -> int:
     dead_sessions = select(AuthSession.id).where(
         (AuthSession.revoked_at.is_not(None)) | (AuthSession.expires_at <= now)
     )
+    await session.execute(text("DELETE FROM check_access WHERE expires_at <= now()"))
+    expired_external = (
+        CheckRun.package_id.is_not(None)
+        & (CheckRun.status.not_in(("queued", "running")))
+        & (
+            CheckRun.last_activity_at
+            < now - timedelta(seconds=settings.epoz_integration_session_ttl_seconds)
+        )
+        & text("NOT EXISTS (SELECT 1 FROM check_access WHERE run_id=check_runs.id)")
+    )
     ids = list(
         await session.scalars(
             select(CheckRun.id).where(
-                (CheckRun.session_id.in_(dead_sessions))
-                | (CheckRun.session_id.is_(None))
-                | (CheckRun.last_activity_at < idle_before)
+                expired_external
+                | (
+                    CheckRun.user_id.is_not(None)
+                    & (
+                        (CheckRun.session_id.in_(dead_sessions))
+                        | (CheckRun.session_id.is_(None))
+                        | (CheckRun.last_activity_at < idle_before)
+                    )
+                )
             )
         )
     )
@@ -185,14 +201,39 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
             }
         )
     edition = await loader.get_active(session)
+    external = {}
+    if run.package_id is not None:
+        stage = (run.progress or {}).get("stage", "queued")
+        external = {
+            "run_id": run.id,
+            "package_id": run.package_id,
+            "stage": stage,
+            "documents_count": len(files),
+            "processed_documents": sum(
+                "classification" in (f.external_meta or {})
+                if stage == "classifying"
+                else f.parse_status != "queued"
+                for f in files
+            ),
+            "incomplete": any(
+                f.parse_status == "error"
+                or (stage in ("processing", "completed") and not f.role_detected)
+                for f in files
+            ),
+        }
     return {
+        **external,
         "id": run.id,
         "status": run.status,
         "created_at": run.created_at.isoformat(),
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
         "error": run.error,
         "progress": run.progress or {},
-        "params": run.params or {},
+        "params": {
+            k: v
+            for k, v in (run.params or {}).items()
+            if k not in ("signature", "external_user_id")
+        },
         "epoz": {
             "edition_id": run.epoz_edition_id,
             "title": edition.title if edition and edition.id == run.epoz_edition_id else None,
@@ -202,7 +243,18 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
                 "id": f.id,
                 "name": f.name,
                 "role": f.role,
-                "role_label": ROLES.get(f.role, f.role),
+                "role_label": "Роль не определена"
+                if run.package_id and not f.role_detected
+                else ROLES.get(f.role, f.role),
+                **(
+                    {
+                        "format": (f.external_meta or {}).get("format"),
+                        "classification": (f.external_meta or {}).get("classification"),
+                        "external_id": (f.external_meta or {}).get("external_id"),
+                    }
+                    if run.package_id
+                    else {}
+                ),
                 "role_detected": f.role_detected,
                 "role_detected_label": ROLES.get(f.role_detected or "", None),
                 "is_winner": f.is_winner,
@@ -217,3 +269,16 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
         "results": out_results,
         "counts": counts,
     }
+
+
+async def recover_external(session: AsyncSession, settings: Settings) -> None:
+    """При быстром перезапуске блокировка задания ещё не просрочена на старте."""
+    await session.execute(
+        text("""
+        UPDATE jobs j SET status='queued',locked_at=NULL,locked_by=NULL
+        FROM check_runs r WHERE j.dedupe_key='check:' || r.id AND r.package_id IS NOT NULL
+        AND j.status='running' AND j.locked_at < now()-make_interval(secs=>:ttl)
+        AND pg_try_advisory_xact_lock(hashtextextended('epoz:' || r.id,0))
+    """),
+        {"ttl": settings.worker_stale_after_seconds},
+    )

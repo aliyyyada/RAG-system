@@ -56,6 +56,20 @@ def build_report(run: dict[str, Any]) -> bytes:
     )
     append(sources, ("Пункт", "Документ", "Страница", "Раздел и пункт", "Цитата"), header=True)
     count = 1
+    if run.get("incomplete"):
+        for file in run["files"]:
+            if file["parse_error"] or not file["role_detected"]:
+                append(
+                    report,
+                    (
+                        "",
+                        file["name"],
+                        "Неполный пакет",
+                        "",
+                        file["parse_error"] or "Не определена роль",
+                    ),
+                )
+                count += 1
     source_count = 1
     for result in run["results"]:
         code, title = result["code"], result["title"]
