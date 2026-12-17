@@ -1,0 +1,36 @@
+name: EPOZ offline update with ODBC 18
+on:
+  push:
+    branches: [epoz-check]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    env:
+      EPOZ_ACCEPT_ODBC_EULA: Y
+      APP_VERSION: epoz-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify application images
+        run: |
+          cp .env.example .env
+          docker compose build app proxy
+          docker run --rm "rag/backend:$APP_VERSION" python -c 'import pyodbc; from app.main import app; from app.worker.main import HANDLERS; assert "ODBC Driver 18 for SQL Server" in pyodbc.drivers() and "check_run" in HANDLERS'
+      - name: Package for existing installations
+        run: |
+          mkdir -p update/scripts/offline
+          cp scripts/offline/update.ps1 update/scripts/offline/
+          cp docker-compose.yml docker-compose.cpu.yml docs/epoz-delphi.md update/
+          cd update
+          printf '%s\n' "$APP_VERSION" > VERSION
+          printf '%s\n' "rag/backend:$APP_VERSION" "rag/proxy:$APP_VERSION" > images.txt
+          docker save -o images.tar "rag/backend:$APP_VERSION" "rag/proxy:$APP_VERSION"
+          sha256sum images.tar > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: epoz-odbc-update
+          path: update/
+          retention-days: 7
