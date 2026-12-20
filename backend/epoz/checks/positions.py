@@ -11,11 +11,11 @@ HEADERS = {
     "full": r"^полноенаименование",
     "article": r"^(артикул|арт\.|заводскоеобозначение)",
     "model": r"^(модель|марка)",
-    "spec": r"^(характеристик|техническиехарактеристик|параметры)",
+    "spec": r"^(характеристик|техническиетребован|техническиехарактеристик|параметры)",
     "terms": r"^(дополнительныеусловия|примечание)",
     "qty": r"^(кол-?во|количеств|объем)",
     "price": r"^(цена|стоимостьза)",
-    "total": r"^(всего|стоимость|сумма|итого)",
+    "total": r"^(общаястоимость|всего|стоимость|сумма|итого)",
     "vat": r"^(ставка)?ндс",
     **ens.HEADERS,
 }
@@ -45,29 +45,49 @@ def number(value):
 
 
 def rows(f):
+    if f.role == "kp" and not f.tables:
+        yield from scan_rows(f)
     columns = {}
     width = 0
     cursor = 0
     for table_id, table in enumerate(f.tables, 1):
+        upper = {}
         for row_id, row in enumerate(table, 1):
             header = {}
             for i, cell in enumerate(row):
                 key = next((k for k, p in HEADERS.items() if re.search(p, sq(cell))), None)
                 if key:
                     header.setdefault(key, i)
+            if "qty" in header and "number" in header:
+                upper = header
             if set(header) & {"name", "full", "code"} and len(header) >= 2:
-                columns, width = header, len(row)
+                columns, width = {**upper, **header}, len(row)
                 continue
             if len(row) != width or not columns:
                 continue
             values = {k: norm_ws(row[i]) for k, i in columns.items() if row[i].strip()}
+            if (
+                f.role == "competition"
+                and "number" in columns
+                and not re.fullmatch(r"\d+\.?", values.get("number", ""))
+            ):
+                continue
+            for key, pattern in (
+                ("okpd", r"ОКПД\s*2\s*[:№]?\s*(\d{2}(?:\.\d{1,3})+)"),
+                ("okved", r"ОКВЭД\s*2\s*[:№]?\s*(\d{2}(?:\.\d{1,3})+)"),
+                ("article", r"(?<!\d)(\d{4}-\d{4})(?!\d)"),
+                ("ntd", r"\b((?:ГОСТ|ТУ)\s+[\d.-]+)"),
+            ):
+                match = re.search(pattern, " ".join(row), re.I)
+                if match:
+                    values.setdefault(key, match[1])
             name = values.get("name") or values.get("full") or values.get("code")
             if not name or re.match(r"^(итого|всего|сумма|ндс)\b", name, re.I):
                 continue
             if all(c.strip() == str(i) for i, c in enumerate(row, 1)):
                 continue
             quote = "| " + " | ".join(row) + " |"
-            offset = f.text.find(name, cursor)
+            offset = f.text.find(quote, cursor)
             if offset >= 0:
                 cursor = offset + len(name)
                 quote = f.text[f.text.rfind("\n", 0, offset) + 1 :].split("\n", 1)[0]
@@ -347,3 +367,25 @@ async def check_ens(ctx, res):
                 await ens.compare(ctx, res, f, pos, cells, i)
     if not res.values.get("ens"):
         res.add("Позиции ЕНС", "insufficient", "Нет однозначно извлечённых позиций")
+
+
+def scan_rows(f):
+    """Только строки с обозначением изделия и явной парой цен в счёте."""
+    pattern = re.compile(
+        r"(?P<number>\d{1,4})[\s\[|]+(?P<name>[^\n]{1,90}?(?P<article>\d{3}\s?\d-\d{4})[^\n]{0,80}?)\s+(?:(?P<qty>\d+)[\s|]+(?P<unit>[A-Za-zА-Яа-я.]{1,5})|(?P<unit2>шт\.?|кг|м)\s+(?P<qty2>\d+))\s+(?P<price>\d+[.,]\d\d)\s+(?P<total>\d[\d ]*[.,]\d\d)",
+        re.I,
+    )
+    for i, match in enumerate(pattern.finditer(f.text), 1):
+        v = {k.rstrip("2"): value for k, value in match.groupdict().items() if value}
+        yield dict(
+            id=f"{f.logical_id}:0:{i}",
+            doc=f.logical_id,
+            role=f.role,
+            table=0,
+            row=i,
+            values=v,
+            source=f.quote(match[0], len(match[0]) + 20),
+            ocr=f.scanned,
+            winner=f.is_winner,
+            original={},
+        )

@@ -6,6 +6,7 @@ Tesseract — отдельная программа, установленная 
 """
 
 import io
+import math
 import re
 import shutil
 import subprocess  # noqa: S404 — запускаем только tesseract с фиксированными аргументами
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from statistics import median
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from app.ingest.errors import ParseError
 from app.ingest.text_blocks import point_of
@@ -46,6 +47,20 @@ def ocr_image(
         raise ParseError("OCR недоступен: в образе не установлен tesseract", stage="ocr")
     deadline = time.monotonic() + timeout
     original = _recognize(exe, image, languages, dpi, timeout)
+    baseline = parse_tsv(original)
+    if baseline.confidence < LOW_CONFIDENCE or len(baseline.text) < 20:
+        try:
+            candidate = _enhance(image, original, exe, dpi, deadline)
+            remaining = deadline - time.monotonic()
+            if remaining > 1:
+                retry = _recognize(exe, candidate, languages, dpi, remaining)
+                sample = parse_tsv(retry)
+                if sample.confidence > baseline.confidence and len(sample.text) >= max(
+                    5, len(baseline.text) * 0.75
+                ):
+                    original, image = retry, candidate
+        except (ParseError, ValueError, OSError, subprocess.TimeoutExpired):
+            pass
     if retry_invoice_row:
         try:
             return _retry_invoice_row(exe, image, languages, dpi, deadline, original)
@@ -284,3 +299,41 @@ def _read_crop(
         return ""
     tsv = _recognize(exe, image, languages, dpi, remaining, psm="7", digits_only=digits_only)
     return " ".join(parse_tsv(tsv).paragraphs)
+
+
+def _enhance(image, tsv, exe, dpi, deadline):
+    """Повтор только на слабых страницах. Поворот OSD и медиана наклона строк."""
+    gray = ImageOps.autocontrast(image.convert("L"))
+    thumb = gray.copy()
+    thumb.thumbnail((1500, 1500))
+    buffer = io.BytesIO()
+    thumb.save(buffer, format="PNG")
+    remaining = deadline - time.monotonic()
+    if remaining < 1:
+        return gray
+    proc = subprocess.run(  # noqa: S603
+        [exe, "stdin", "stdout", "--psm", "0", "-l", "osd", "--dpi", str(dpi)],
+        input=buffer.getvalue(),
+        capture_output=True,
+        timeout=min(5, remaining),
+    )
+    output = proc.stdout.decode("utf8", "replace")
+    rotation = re.search(r"Rotate: (90|180|270)", output)
+    confidence = re.search(r"Orientation confidence: ([0-9.]+)", output)
+    if rotation and confidence and float(confidence[1]) >= 3:
+        gray = gray.rotate(-int(rotation[1]), expand=True, fillcolor=255)
+    else:
+        slopes = []
+        for line in _ocr_lines(tsv):
+            a, b = line[0], line[-1]
+            if len(line) >= 4 and b.left - a.left > gray.width / 4:
+                slopes.append((b.top + b.height - a.top - a.height) / (b.left - a.left))
+        if len(slopes) >= 3:
+            angle = math.degrees(math.atan(median(slopes)))
+            if 0.3 < abs(angle) < 7:
+                gray = gray.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor=255)
+    gray = gray.filter(ImageFilter.MedianFilter(3))
+    mean = gray.filter(ImageFilter.BoxBlur(max(8, dpi // 14)))
+    return ImageChops.subtract(gray, mean, offset=128).point(
+        lambda value: 255 if value >= 116 else 0
+    )

@@ -122,7 +122,14 @@ def _parse_page(page: Any, page_no: int, settings: Settings, result: ParsedFile)
     lines = body.extract_text_lines(return_chars=True)
     text_chars = sum(len(ln["text"].strip()) for ln in lines)
 
-    if text_chars < settings.ocr_min_chars and not tables:
+    sample = "".join(ln["text"] for ln in lines)
+    damaged = sample.count("�") + sample.count("(cid:") * 5 > max(5, len(sample) // 5)
+    empty_tables = (
+        not any(any((c or "").strip() for row in t.extract() for c in row) for t in tables)
+        if text_chars < settings.ocr_min_chars
+        else False
+    )
+    if damaged or (text_chars < settings.ocr_min_chars and empty_tables):
         _ocr_page(page, page_no, settings, result)
         return
 

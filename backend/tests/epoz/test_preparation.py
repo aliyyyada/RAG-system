@@ -117,3 +117,27 @@ def test_registry():
     ctx.files.append(reg)
     compare_registry(ctx, res, note)
     assert any("КПП" in i["label"] and i["status"] == "fail" for i in res.items)
+
+
+def test_invoice_after_preamble_and_reference():
+    raw = (
+        NOTE
+        + "\nПриложения: Счет №12 от 01.01.2026\n--- стр. 2 ---\nБанк ИНН _ 1234567890\nОтправлено. Счет №12 от 01.01.2026\nВсего к оплате: 300,00\n--- стр. 3 ---\nЗавершение публикации"
+    )
+    p = prepare([file(raw)], 1)
+    assert p["offers"] == p["vendors"] == 1
+    assert [d["role"] for d in p["docs"]] == ["note", "invoice", "other"]
+    assert p["docs"][1]["page"] == p["docs"][1]["last"] == 2
+
+
+def test_faint_scan(monkeypatch):
+    from PIL import Image
+
+    from app.ingest import ocr
+
+    monkeypatch.setattr(ocr.shutil, "which", lambda _: "tesseract")
+    monkeypatch.setattr(ocr, "_enhance", lambda image, *_: image)
+    good = "header\n5\t1\t1\t1\t1\t1\t0\t0\t10\t10\t90\tДоговор"
+    results = iter(["header", good])
+    monkeypatch.setattr(ocr, "_recognize", lambda *_: next(results))
+    assert ocr.ocr_image(Image.new("L", (10, 10)), "rus", 300, 30).text == "Договор"

@@ -56,23 +56,58 @@ def page(raw, offset):
     return next((int(m[1]) for m in reversed(list(PAGE.finditer(raw, 0, offset + 1)))), 1)
 
 
+INVOICE = re.compile(r"\bсч[её]т\s+(?:на оплату\s+)?№\s*[\w/-]+", re.I)
+
+
 def cuts(raw):
     marks = [0]
     previous = None
-    for m in HEAD.finditer(raw):
-        header = norm_ws(m[0]).casefold()
-        prefix = pkg.clean_text(raw[marks[-1] : m.start()])
-        if "продолжение" in header:
+    # Банковские реквизиты продавца часто стоят перед заголовком счёта.
+    pages = list(PAGE.finditer(raw))
+    hits = {m.start(): m[0] for m in HEAD.finditer(raw)}
+    for m in INVOICE.finditer(raw):
+        page_start = next((p.start() for p in reversed(pages) if p.start() <= m.start()), 0)
+        prefix = raw[page_start : m.start()]
+        if not re.search(r"банк|ИНН|платежного поручения", prefix, re.I) or re.search(
+            r"приложения\s*:", prefix, re.I
+        ):
+            continue
+        if not re.search(
+            r"сч[её]т\s+(?:на оплату\s+)?№",
+            raw[raw.rfind("\n", 0, m.start()) + 1 : m.start()],
+            re.I,
+        ) and re.search(r"от\s*\d", raw[m.end() : m.end() + 28], re.I):
+            hits.setdefault(m.start(), m[0])
+    for offset, title in sorted(hits.items()):
+        header = norm_ws(title).casefold()
+        prefix = pkg.clean_text(raw[marks[-1] : offset])
+        if "продолжение" in header or not prefix and previous:
             continue
         if previous is not None or (prefix and (detect_role(prefix) or len(prefix) > 900)):
             if previous == header and not re.search(r"итого|всего к оплате|подпись", prefix, re.I):
-                end = raw.find("\n---", m.end())
+                end = raw.find("\n---", offset + len(title))
                 old = set(INN_RE.findall(prefix))
-                new = set(INN_RE.findall(raw[m.end() : end if end >= 0 else None]))
+                new = set(INN_RE.findall(raw[offset + len(title) : end if end >= 0 else None]))
                 if not old or not new or old == new:
                     continue
-            marks.append(m.start())
+            start = next((m.start() for m in reversed(pages) if m.start() <= offset), 0)
+            preamble = raw[start:offset]
+            if start > marks[-1] and (
+                not pkg.clean_text(preamble)
+                or re.match("Приложение №", pkg.clean_text(preamble), re.I)
+                or (
+                    INVOICE.search(title)
+                    and re.search(r"банк|ИНН|платежного поручения", preamble, re.I)
+                    and not INVOICE.search(preamble)
+                )
+            ):
+                offset = start
+            if offset > marks[-1]:
+                marks.append(offset)
         previous = header
+    for m in pages[1:]:
+        if re.match(r"\s*(?:Завершение публикации|Выписка из ЕГРЮЛ)", raw[m.end() :], re.I):
+            marks.append(m.start())
     # Новый блок реквизитов продавца после завершённого счёта без повторения заголовка.
     for m in re.finditer(r"(?im)^(?:поставщик|продавец|исполнитель)\s*:.*", raw):
         before = raw[max(k for k in marks if k <= m.start()) : m.start()]
@@ -104,6 +139,16 @@ def describe(f, start, end, edit):
             ),
             detect_role(title) or role,
         )
+    if (
+        not h
+        and not role
+        and INVOICE.search(body[:1600])
+        and not re.search(r"приложения\s*:", body[:1600], re.I)
+    ):
+        role = "invoice"
+        title = INVOICE.search(body[:1600])[0]
+    if re.match("Завершение публикации", body, re.I):
+        role = "other"
     auto = role or (f.role_detected if not start else None)
     label = edit.get("role") or auto or "other"
     kind = ALIASES.get(label, label)
@@ -111,6 +156,11 @@ def describe(f, start, end, edit):
         re.split(r"\b(?:покупатель|заказчик|грузополучатель)\s*:", body, flags=re.I)[0]
         if kind == "kp"
         else body
+    )
+    seller = re.sub(
+        r"(?i)\bИНН\s*[_:№]?\s*((?:\d[ \t]*){10}(?:\d[ \t]*\d)?)(?!\d)",
+        lambda m: "ИНН " + "".join(m[1].split()) + " ",
+        seller,
     )
     ids = list(dict.fromkeys(INN_RE.findall(seller)))
     entities = []
@@ -157,6 +207,39 @@ def describe(f, start, end, edit):
                     quote=quote,
                 )
             )
+    if kind == "contract":
+        for m in re.finditer(
+            r"(?:общая )?сумма договора составляет\s+([\d ]+)\s*\([^)]{1,250}\)\s*руб\w*\s+(\d{1,2}) коп\w*[^.\n]*",
+            body,
+            re.I,
+        ):
+            amounts.append(
+                dict(
+                    kind=kind,
+                    value=str(Decimal(m[1].replace(" ", "")) + Decimal(m[2]) / 100),
+                    vat="с учетом НДС" if re.search("с учетом НДС", m[0], re.I) else "",
+                    quote=m[0],
+                )
+            )
+    if kind == "kp":
+        for m in re.finditer(
+            r"(?:итого с НДС|всего к оплате|стоимость заказа|на сумму)\s*:?\s*(\d[\d ]*[,.]\d{2})",
+            body,
+            re.I,
+        ):
+            if any(
+                Decimal(a["value"]) == Decimal(m[1].replace(" ", "").replace(",", "."))
+                for a in amounts
+            ):
+                continue
+            amounts.append(
+                dict(
+                    kind=kind,
+                    value=str(Decimal(m[1].replace(" ", "").replace(",", "."))),
+                    vat="с НДС" if "ндс" in m[0].lower() else "",
+                    quote=m[0],
+                )
+            )
     return dict(
         id=f"{f.id}:{start}",
         file=f.id,
@@ -172,7 +255,9 @@ def describe(f, start, end, edit):
         inns=ids,
         entities=entities,
         amounts=amounts,
-        number=field(r"№\s*([\w/-]+)"),
+        number=INVOICE.search(title)[0].split("№")[-1].strip()
+        if INVOICE.search(title)
+        else field(r"№\s*([\w/-]+)"),
         date=field(r"\b(\d\d\.\d\d\.\d{4})"),
         evidence=title or body[:180],
         status=f.parse_status,
@@ -230,10 +315,12 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
     for d in docs:
         for entity in d["entities"]:
             key = entity["inn"]
-            if entity["name"] or key not in suppliers:
+            if (entity["name"] and key not in chosen) or key not in suppliers:
                 suppliers[key] = entity["name"]
             if entity["selected"]:
                 chosen.add(key)
+    if winner and winner not in suppliers:
+        raise ValueError("Выберите поставщика из документов")
     selected = winner or (next(iter(chosen)) if len(chosen) == 1 else "")
     logical_files = logical(files, docs, selected)
     notes = "\n".join(f.text for f in logical_files if f.role == "note")
@@ -254,6 +341,8 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
         )
     ):
         errors.append("Для этого основания или способа профиль проверки пока не реализован.")
+    if re.search(r"не\s+(?:является\s+)?(?:у\s+)?единственн\w+\s+поставщик", notes, re.I):
+        sole = False
     if basis not in re.sub(r"\s", "", notes) or not sole:
         errors.append("Догрузите записку с основанием и способом закупки.")
     if profile:
