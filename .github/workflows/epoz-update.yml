@@ -1,5 +1,6 @@
 name: EPOZ offline update with ODBC 18
 on:
+  workflow_dispatch:
   push:
     branches: [epoz-check]
 permissions:
@@ -19,19 +20,17 @@ jobs:
           cp .env.example .env
           docker compose build app proxy
           docker run --rm "rag/backend:$APP_VERSION" python -c 'import pyodbc; from app.main import app; from app.worker.main import HANDLERS; assert "ODBC Driver 18 for SQL Server" in pyodbc.drivers() and "check_run" in HANDLERS'
-      - name: Package for existing installations
-        run: |
-          mkdir -p update/scripts/offline
-          cp scripts/offline/update.ps1 update/scripts/offline/
-          cp docker-compose.yml docker-compose.cpu.yml docs/epoz-delphi.md update/
-          cd update
-          printf '%s\n' "$APP_VERSION" > VERSION
-          printf '%s\n' "rag/backend:$APP_VERSION" "rag/proxy:$APP_VERSION" > images.txt
-          docker save -o images.tar "rag/backend:$APP_VERSION" "rag/proxy:$APP_VERSION"
-          sha256sum images.tar images.txt VERSION docker-compose*.yml scripts/offline/update.ps1 epoz-delphi.md > SHA256SUMS
-          sha256sum -c SHA256SUMS
+      - name: Package two images and a source overlay
+        run: bash scripts/offline/package-epoz.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: epoz-test-update
+          path: epoz-test-update/
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: epoz-odbc-update
           path: update/
-          retention-days: 7
+          if-no-files-found: error
+          retention-days: 30
