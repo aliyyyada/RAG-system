@@ -46,6 +46,15 @@ def _match(pattern: str, text: str) -> re.Match[str] | None:
 
 
 def _find(ctx: Ctx, pattern: str) -> FileData | None:
+    if any(f.logical_id for f in ctx.files):
+        role = {
+            NOTE: "note",
+            CONDITIONS: "conditions",
+            COMPETITION: "competition",
+            CONTRACT: "contract",
+        }.get(pattern)
+        if role:
+            return ctx.first_ok(role)
     return next((f for f in ctx.files if f.ok and _match(pattern, f.text)), None)
 
 
@@ -137,6 +146,11 @@ def _registry_address_key(value: str) -> tuple[str, ...]:
 
 
 def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
+    if note.logical_id:
+        from epoz.checks.registry import compare_registry
+
+        compare_registry(ctx, res, note)
+        return
     sources = [f for f in ctx.files if f.ok and f.id != note.id and _match(REGISTRY, f.text[:4000])]
     unresolved = [file for file in ctx.files if file.role == "registry" and file not in sources]
     for file in unresolved:
@@ -1197,6 +1211,18 @@ async def _ens(
     conditions: FileData | None,
     contract: FileData | None,
 ) -> None:
+    if code == "2.2":
+        res.add(
+            "Обязательность ЕНС",
+            CLARIFY,
+            "Нужен утверждённый перечень ОКПД2. Наличие записи в ЕНС не подтверждает обязательность.",
+        )
+        return
+    if code == "2.4" and any(f.logical_id for f in ctx.files):
+        from epoz.checks.positions import check_ens
+
+        await check_ens(ctx, res)
+        return
     basis = note and _match(r"6\.6\.2\s*\(\s*39\s*\)", note.text)
     subject = _field(conditions, CONDITION_FIELDS["Предмет"])
     if not note or not basis or not subject or not _match(r"^поставка\s+", subject[1]):
@@ -1218,8 +1244,6 @@ async def _ens(
         OK,
         f"Предмет: {subject[1]}. Основание 6.6.2(39) указано в записке.",
     )
-    if code == "2.2":
-        return
     if code == "2.4":
         sources = [
             f
@@ -1389,6 +1413,11 @@ def _offer_sections(ctx: Ctx):
 
 
 def _offer_records(ctx: Ctx):
+    if any(f.logical_id for f in ctx.files):
+        for f in ctx.role("kp"):
+            if f.ok and f.supplier_inn and OFFER_HEADER.search(f.text):
+                yield f, f.supplier_inn, f.text, OFFER_HEADER.search(f.text)[0]
+        return
     for file, section in _offer_sections(ctx):
         headers = list(OFFER_HEADER.finditer(section))
         for index, header in enumerate(headers):
@@ -2131,6 +2160,23 @@ def _winning_offer(
             "Нужны договор и записка с идентификацией выбранного поставщика.",
         )
         return None
+    if note.logical_id:
+        inn = ctx.run.params["draft"]["selected"]
+        matches = [f for f in ctx.role("kp") if f.is_winner and f.ok]
+        if (
+            len(matches) == 1
+            and inn in INN_RE.findall(contract.text)
+            and inn in INN_RE.findall(note.text)
+        ):
+            for source in (note, contract, matches[0]):
+                _evidence(res, source, inn)
+            return matches[0], matches[0].text
+        res.add(
+            "КП победителя",
+            INSUFFICIENT,
+            "Нужны совпадающие ИНН в записке, договоре и одном КП выбранного поставщика.",
+        )
+        return None
     supplier = SUPPLIER.search(norm_ws(note.text))
     if not supplier or not (
         _named_quotes(contract, supplier.group(1))
@@ -2191,7 +2237,8 @@ async def _winner_comparison(
     if selected is None or contract is None:
         return
     offer, text = selected
-    _winner_positions(res, offer, text, contract)
+    if not contract.logical_id:
+        _winner_positions(res, offer, text, contract)
     op = _price_from_total(text)
     cp = _price_from_total(contract.text)
     if op and cp:
@@ -2792,7 +2839,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         res.add(
             "История закупок",
             INSUFFICIENT,
-            f"Нужна история закупок по ОКПД2 и данные для проверки подп. {label}."
+            f"Автоматическая проверка истории и дробления недоступна. Нужна история закупок по ОКПД2 и данные для проверки подп. {label}."
             + (" Текст подпункта в редакции не найден." if not res.epoz else ""),
         )
     elif code in {"4.2", "4.3", "4.4"}:
@@ -2862,7 +2909,7 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         await _winner_comparison(ctx, res, contract, note, conditions)
     elif code in {"1.4", "6.4", "6.5"}:
         _threshold(ctx, res, note, competition, code)
-        if code == "1.4":
+        if code == "1.4" and not any(f.logical_id for f in ctx.files):
             _compare_offer_items(ctx, res, contract, "7.2")
     elif code in {"6.1", "6.2"}:
         found = _find_request(ctx, note)
@@ -2910,7 +2957,8 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
     elif code in {"6.6", "6.7", "6.8", "7.2"}:
         if code == "7.2":
             _compare_subject(res, conditions, contract)
-        _compare_offer_items(ctx, res, contract, code)
+        if not any(f.logical_id for f in ctx.files):
+            _compare_offer_items(ctx, res, contract, code)
     elif code == "7.3":
         _competition_result(ctx, res, note, competition)
         if competition:

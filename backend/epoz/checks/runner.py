@@ -22,7 +22,7 @@ from app.config import Settings
 from app.worker import queue
 from app.worker.queue import ClaimedJob
 from epoz import loader
-from epoz.checks import classification, external_documents, pkg, preparation, service
+from epoz.checks import classification, external_documents, pkg, positions, preparation, service
 from epoz.checks.customer_data import PREFIX, criterion_number
 from epoz.checks.customer_rules import evaluate
 from epoz.checks.extract import extract_file
@@ -176,7 +176,12 @@ async def _classify(
         if run.params.get("workflow"):
             old = run.params.get("draft", {})
             draft = preparation.prepare(
-                files, run.params["version"], old.get("docs"), old.get("basis", preparation.BASIS)
+                files,
+                run.params["version"],
+                old.get("docs"),
+                old.get("basis", preparation.BASIS),
+                links=old.get("matrix", {}).get("links"),
+                fixes=old.get("matrix", {}).get("fixes"),
             )
             run.params = {
                 **run.params,
@@ -305,6 +310,8 @@ async def _process(
             try:
                 if crit.code.startswith(PREFIX):
                     res = await evaluate(ctx, criterion_number(crit.code))
+                    if workflow:
+                        positions.contribute(ctx, res, criterion_number(crit.code))
                 elif rule:
                     res = await rule(ctx)
                 else:

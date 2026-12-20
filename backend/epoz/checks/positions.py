@@ -1,0 +1,349 @@
+"""Матрица позиций. Идентификатор строки используется только для адресации доказательств."""
+
+import re
+from collections import Counter
+from decimal import Decimal
+
+from epoz.checks import ens
+from epoz.checks.textutil import norm_ws, sq
+
+HEADERS = {
+    "full": r"^полноенаименование",
+    "article": r"^(артикул|арт\.|заводскоеобозначение)",
+    "model": r"^(модель|марка)",
+    "spec": r"^(характеристик|техническиехарактеристик|параметры)",
+    "terms": r"^(дополнительныеусловия|примечание)",
+    "qty": r"^(кол-?во|количеств|объем)",
+    "price": r"^(цена|стоимостьза)",
+    "total": r"^(всего|стоимость|сумма|итого)",
+    "vat": r"^(ставка)?ндс",
+    **ens.HEADERS,
+}
+LABELS = {
+    "code": "ЕНС",
+    "name": "Наименование",
+    "okpd": "ОКПД2",
+    "okved": "ОКВЭД2",
+    "article": "Артикул",
+    "model": "Модель",
+    "ntd": "НТД",
+    "spec": "Характеристики",
+    "unit": "Ед. изм.",
+    "qty": "Количество",
+    "price": "Цена",
+    "total": "Стоимость",
+    "vat": "НДС",
+    "full": "Полное наименование",
+    "terms": "Условия",
+}
+EDITABLE = {"name", "article", "model", "spec", "unit", "qty", "code", "ntd", "okpd", "okved"}
+
+
+def number(value):
+    clean = re.sub(r"\s+|руб\.?$|₽", "", value, flags=re.I).replace(",", ".")
+    return Decimal(clean) if re.fullmatch(r"\d{1,16}(?:\.\d{1,10})?", clean) else None
+
+
+def rows(f):
+    columns = {}
+    width = 0
+    cursor = 0
+    for table_id, table in enumerate(f.tables, 1):
+        for row_id, row in enumerate(table, 1):
+            header = {}
+            for i, cell in enumerate(row):
+                key = next((k for k, p in HEADERS.items() if re.search(p, sq(cell))), None)
+                if key:
+                    header.setdefault(key, i)
+            if set(header) & {"name", "full", "code"} and len(header) >= 2:
+                columns, width = header, len(row)
+                continue
+            if len(row) != width or not columns:
+                continue
+            values = {k: norm_ws(row[i]) for k, i in columns.items() if row[i].strip()}
+            name = values.get("name") or values.get("full") or values.get("code")
+            if not name or re.match(r"^(итого|всего|сумма|ндс)\b", name, re.I):
+                continue
+            if all(c.strip() == str(i) for i, c in enumerate(row, 1)):
+                continue
+            quote = "| " + " | ".join(row) + " |"
+            offset = f.text.find(name, cursor)
+            if offset >= 0:
+                cursor = offset + len(name)
+                quote = f.text[f.text.rfind("\n", 0, offset) + 1 :].split("\n", 1)[0]
+            evidence = f.quote(quote, width=len(quote) + 25)
+            evidence["text"] = quote
+            yield dict(
+                id=f"{f.logical_id}:{table_id}:{row_id}",
+                doc=f.logical_id,
+                role=f.role,
+                table=table_id,
+                row=row_id,
+                values=values,
+                source=evidence,
+                ocr=f.scanned,
+                winner=f.is_winner,
+                original={},
+            )
+
+
+def key(k, value):
+    if k == "unit":
+        return ens.unit_key(value)
+    if k in ("qty", "price", "total"):
+        return number(value)
+    if k in ("code", "okpd", "okved"):
+        return value.strip()
+    return sq(value).strip('«»"')
+
+
+def rank(left, right):
+    for score, fields in enumerate(
+        [("code",), ("article", "model"), ("name", "full"), ("spec",)], 1
+    ):
+        a = {key(k, left[k]) for k in fields if left.get(k)}
+        b = {key(k, right[k]) for k in fields if right.get(k)}
+        if a and b:
+            if a & b:
+                return score
+            if score == 1:
+                return 0
+    return 0
+
+
+def compare(a, b):
+    diffs = {}
+    for k in LABELS.keys() & a.keys() & b.keys():
+        x, y = key(k, a[k]), key(k, b[k])
+        if x is None or y is None or x != y:
+            diffs[k] = [a[k], b[k]]
+    return diffs
+
+
+def matrix(files, links=None, fixes=None):
+    groups = {
+        f.logical_id: list(rows(f))
+        for f in files
+        if f.role in ("conditions", "tz", "note", "contract", "competition", "kp", "nmc")
+    }
+    items = {r["id"]: r for group in groups.values() for r in group}
+    for rid, changes in (fixes or {}).items():
+        r = items.get(rid)
+        if (
+            not r
+            or not r["ocr"]
+            or changes.keys() - EDITABLE
+            or changes.keys() - r["values"].keys()
+        ):
+            raise ValueError("Недопустимая правка OCR")
+        for k, v in changes.items():
+            if not v.strip() or len(v) > 300:
+                raise ValueError("Проверьте исправленное значение")
+            r["original"][k] = r["values"][k]
+            r["values"][k] = v
+    primary = next(
+        (
+            f.logical_id
+            for role in ("contract", "tz", "conditions", "competition", "nmc", "kp")
+            for f in files
+            if f.role == role and groups.get(f.logical_id)
+        ),
+        None,
+    )
+    base = groups.get(primary, [])
+    ids = {r["id"] for r in base}
+    links = links or {}
+    if set(links) - (items.keys() - ids) or set(links.values()) - ids:
+        raise ValueError("Связи устарели. Обновите матрицу.")
+    comparisons = []
+    for doc, group in groups.items():
+        if doc == primary:
+            continue
+        proposed = {}
+        for r in group:
+            rid = r["id"]
+            candidates = [(v, b["id"]) for b in base if (v := rank(b["values"], r["values"]))]
+            best = min((v for v, _ in candidates), default=None)
+            options = [i for v, i in candidates if v == best]
+            proposed[rid] = [links[rid]] if rid in links else options
+        fixed = [links[r["id"]] for r in group if r["id"] in links]
+        if len(set(fixed)) != len(fixed):
+            raise ValueError("Повторная связь с одной позицией")
+        counts = Counter(c[0] for c in proposed.values() if len(c) == 1)
+        used = set()
+        for r in group:
+            rid = r["id"]
+            candidates = proposed[rid]
+            parent = (
+                candidates[0]
+                if len(candidates) == 1 and (counts[candidates[0]] == 1 or rid in links)
+                else None
+            )
+            if parent:
+                used.add(parent)
+            comparisons.append(
+                dict(
+                    doc=doc,
+                    base=parent,
+                    item=rid,
+                    manual=rid in links,
+                    issue=""
+                    if parent
+                    else "Неоднозначная связь или дубль"
+                    if candidates
+                    else "Лишняя или несопоставленная позиция",
+                    diff=compare(items[parent]["values"], r["values"]) if parent else {},
+                )
+            )
+        role = next(f.role for f in files if f.logical_id == doc)
+        if group or role in ("kp", "contract", "tz", "competition", "nmc"):
+            for b in base:
+                if b["id"] not in used:
+                    comparisons.append(
+                        dict(
+                            doc=doc,
+                            base=b["id"],
+                            item=None,
+                            manual=False,
+                            issue="Позиция не найдена"
+                            if group
+                            else "Строки документа не извлечены",
+                            diff={},
+                        )
+                    )
+    return dict(
+        items=items,
+        base=[b["id"] for b in base],
+        comparisons=comparisons,
+        labels=LABELS,
+        links=links,
+        fixes=fixes or {},
+    )
+
+
+FIELDS = {
+    "2.1": ["okpd"],
+    "5.7": ["qty", "unit", "price", "total", "name", "article", "model", "vat"],
+    "6.6": ["name", "article", "model"],
+    "6.7": ["spec", "ntd", "model"],
+    "6.8": ["qty", "unit"],
+    "7.1": ["qty", "unit", "name", "spec"],
+    "7.2": ["qty", "unit", "name", "article", "model"],
+    "7.4": ["price", "total", "unit", "qty"],
+    "1.4": ["name", "unit", "qty"],
+}
+
+
+def contribute(ctx, res, code):
+    draft = ctx.run.params["draft"]
+    m = draft["matrix"]
+    items = m["items"]
+    docs = {d["id"]: d for d in draft["docs"]}
+    if code == "6.9":
+        for row in items.values():
+            v = row["values"]
+            if row["role"] not in ("competition", "nmc", "kp", "contract"):
+                continue
+            a, b, c = [number(v.get(k, "")) for k in ("qty", "price", "total")]
+            if a is None or b is None or c is None:
+                res.add(
+                    "Арифметика строки",
+                    "insufficient",
+                    "Нет однозначной тройки количество, цена и сумма.",
+                    row["source"],
+                )
+            else:
+                res.add(
+                    "Арифметика строки",
+                    "ok" if a * b == c else "clarify",
+                    f"{a} × {b} = {a * b}, в документе {c}. Проверьте НДС и округление.",
+                    row["source"],
+                )
+    if code in FIELDS:
+        seen = 0
+        for line in m["comparisons"]:
+            doc = docs[line["doc"]]
+            if code in ("5.7", "7.4") and (doc["kind"] != "kp" or doc["inn"] != draft["selected"]):
+                continue
+            if code in ("1.4", "6.6", "6.7", "6.8", "7.2") and doc["kind"] != "kp":
+                continue
+            if code == "7.1" and doc["kind"] == "kp":
+                continue
+            seen += 1
+            base = items.get(line["base"])
+            row = items.get(line["item"])
+            status = "insufficient"
+            note = line["issue"]
+            if base and row:
+                changes = [
+                    f"{LABELS[k]} {line['diff'][k][0]} → {line['diff'][k][1]}"
+                    for k in FIELDS[code]
+                    if k in line["diff"]
+                ]
+                fields = set(FIELDS[code]) & base["values"].keys() & row["values"].keys()
+                required = {
+                    "5.7": {"qty", "unit", "price"},
+                    "7.4": {"price", "qty"},
+                    "6.8": {"qty", "unit"},
+                    "6.7": {"spec"},
+                    "6.6": {"name"},
+                }
+                sufficient = fields and required.get(code, set()) <= fields
+                status = "clarify" if changes else "ok" if sufficient else "insufficient"
+                note = ", ".join(changes) or (
+                    "Совпадают поля " + ", ".join(LABELS[k] for k in sorted(fields))
+                    if sufficient
+                    else "Недостаточно общих полей"
+                )
+                if line["manual"] or base["original"] or row["original"]:
+                    note += " · ручная сверка"
+            for ref in (base, row):
+                if ref and ref["source"] not in res.quotes:
+                    res.quotes.append(ref["source"])
+            res.add(
+                "Позиция " + str(line["base"] or line["item"]) + " · " + doc["role"],
+                status,
+                note,
+                (row or base)["source"],
+            )
+        if not seen:
+            res.add("Матрица позиций", "insufficient", "Нет сопоставимых строк документов.")
+    if not code.startswith("3.") and any(d["ocr"] and not d["reviewed"] for d in docs.values()):
+        for item in res.items:
+            if item["status"] in ("ok", "fail"):
+                item["status"] = "insufficient"
+                item["note"] = "Требуется сверка OCR. " + item.get("note", "")
+        res.add("Качество OCR", "insufficient", "Есть неподтверждённый скан.")
+    if res.items:
+        res.summary = ""
+        res.finish(
+            "Проверенные поля соответствуют требованию.", "См. расхождения и источники по позициям."
+        )
+
+
+async def check_ens(ctx, res):
+    m = ctx.run.params["draft"]["matrix"]
+    files = {f.logical_id: f for f in ctx.files}
+    for index, r in enumerate(m["items"].values(), 1):
+        f = files[r["doc"]]
+        values = r["values"]
+        pos = ens.Position(**{k: values.get(k, "") for k in ens.HEADERS})
+        pos.name = pos.name or values.get("full", "")
+        await ens.compare(ctx, res, f, pos, [r["source"]["text"]], index)
+        result = res.values["ens"][-1]
+        if values.get("full"):
+            expected = result["reference"].get("full")
+            res.add(
+                "Полное наименование ЕНС · " + r["id"],
+                "ok" if expected and sq(expected) == sq(values["full"]) else "insufficient",
+                f"{values['full']} / {expected or 'нет однозначной записи'}",
+                r["source"],
+            )
+    for f in ctx.files:
+        if f.role in ("tz", "contract", "competition") and not any(
+            r["doc"] == f.logical_id for r in m["items"].values()
+        ):
+            for i, (pos, cells) in enumerate(await ens.extract(ctx, f), 1):
+                await ens.compare(ctx, res, f, pos, cells, i)
+    if not res.values.get("ens"):
+        res.add("Позиции ЕНС", "insufficient", "Нет однозначно извлечённых позиций")

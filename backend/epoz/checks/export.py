@@ -124,6 +124,78 @@ def build_report(run: dict[str, Any]) -> bytes:
             source_count += 1
     report.auto_filter.ref = f"A1:G{count}"
     sources.auto_filter.ref = f"A1:E{source_count}"
+    draft = run.get("params", {}).get("draft")
+    if draft:
+        matrix = draft["matrix"]
+        sheet = book.create_sheet("Позиции")
+        sheet.freeze_panes = "B2"
+        append(
+            sheet,
+            (
+                "Позиция",
+                "Документ",
+                "Страница",
+                "Таблица",
+                "Строка",
+                "Значения",
+                "Исходные значения до ручной правки",
+                "Цитата",
+            ),
+            header=True,
+        )
+        for rid, row in matrix["items"].items():
+            src = row["source"]
+
+            def describe(values, labels=matrix["labels"]):
+                return "\n".join(f"{labels.get(k, k)} — {v}" for k, v in values.items())
+
+            append(
+                sheet,
+                (
+                    rid,
+                    src["file"],
+                    src["page"],
+                    row["table"],
+                    row["row"],
+                    describe(row["values"]),
+                    describe(row["original"]),
+                    src["text"],
+                ),
+            )
+        links = book.create_sheet("Сопоставление")
+        append(links, ("Позиция", "Документ", "Строка", "Связь", "Расхождения"), header=True)
+        for line in matrix["comparisons"]:
+            append(
+                links,
+                (
+                    line["base"],
+                    line["doc"],
+                    line["item"],
+                    "Вручную" if line["manual"] else "Автоматически",
+                    line["issue"] or describe(line["diff"]),
+                ),
+            )
+        review = book.create_sheet("Подготовка")
+        append(
+            review,
+            ("ID", "Файл", "Страницы", "Роль", "Подтверждена", "ИНН", "OCR сверен", "Суммы и НДС"),
+            header=True,
+        )
+        for d in draft["docs"]:
+            name = next(f["name"] for f in run["files"] if f["id"] == d["file"])
+            append(
+                review,
+                (
+                    d["id"],
+                    name,
+                    f"{d['page']}–{d['last']}",
+                    draft["roles"][d["role"]],
+                    bool(d["confirmed"]),
+                    d["inn"],
+                    d["reviewed"],
+                    "\n".join(a["quote"] for a in d["amounts"]),
+                ),
+            )
     buffer = BytesIO()
     book.save(buffer)
     return buffer.getvalue()

@@ -4,7 +4,7 @@ import re
 from dataclasses import replace
 from decimal import Decimal
 
-from epoz.checks import pkg
+from epoz.checks import pkg, positions
 from epoz.checks.extract import extract_file
 from epoz.checks.roles import ROLES, detect_role
 from epoz.checks.textutil import INN_RE, md_tables, norm_ws
@@ -213,7 +213,7 @@ def logical(files, docs, winner=""):
     return out
 
 
-def prepare(files, version, edits=None, basis=BASIS, winner=""):
+def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixes=None):
     docs = []
     for f in files:
         raw = source(f)
@@ -273,6 +273,7 @@ def prepare(files, version, edits=None, basis=BASIS, winner=""):
         errors.append("Сверьте распознанные реквизиты с оригиналом и подтвердите чтение.")
     offers = [d for d in docs if d["kind"] == "kp"]
     return dict(
+        matrix=positions.matrix(logical_files, links, fixes),
         version=version,
         docs=docs,
         basis=basis,

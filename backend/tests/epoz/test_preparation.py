@@ -49,3 +49,71 @@ def test_manual():
     assert len(p["docs"]) == 1 and p["docs"][0]["auto"] == "kp" and not p["offers"]
     with pytest.raises(ValueError):
         prepare([f], 2, [dict(file=1, start=1)])
+
+
+def table(rows):
+    return "| Код ЕНС | Наименование | Кол-во | Ед. изм. | Цена |\n" + "\n".join(
+        "| " + r + " |" for r in rows
+    )
+
+
+def pair(a, b, **kw):
+    contract = file("Договор поставки\n" + table(a))
+    offer = file(KP + table(b), 2)
+    return prepare([contract, offer], 1, **kw)["matrix"]
+
+
+A = "001 | Ключ | 1 | штука | 10"
+B = "002 | Винт | 2 | шт | 5,00"
+
+
+def test_matrix():
+    m = pair([A, B], [B, A.replace("штука", "шт.")])
+    assert len(m["comparisons"]) == 2 and all(
+        not x["issue"] and not x["diff"] for x in m["comparisons"]
+    )
+    assert m["comparisons"][0]["base"] == m["base"][1]
+    m = pair([A, B], ["001 | Ключ | 3 | кг | 11", "003 | Вал | 1 | шт | 5"])
+    assert set(m["comparisons"][0]["diff"]) == {"qty", "unit", "price"}
+    assert sum(bool(x["issue"]) for x in m["comparisons"]) == 2
+
+
+def test_duplicate():
+    m = pair([A], [A, A])
+    assert all(x["issue"] for x in m["comparisons"])
+    left, right = [r["item"] for r in m["comparisons"] if r["item"]]
+    with pytest.raises(ValueError):
+        pair([A], [A, A], links={left: m["base"][0], right: m["base"][0]})
+    assert pair([A], [A, A], links={left: m["base"][0]})["comparisons"][0]["manual"]
+
+
+def test_ocr():
+    f = file("Договор поставки\n" + table([A]))
+    f.ocr_pages = 1
+    assert prepare([f], 1)["errors"]
+    row = prepare([f], 1)["matrix"]["base"][0]
+    fixed = prepare([f], 1, fixes={row: {"qty": "3"}})["matrix"]["items"][row]
+    assert fixed["original"] == {"qty": "1"} and fixed["values"]["qty"] == "3"
+    with pytest.raises(ValueError):
+        prepare([f], 1, fixes={row: {"price": "1"}})
+
+
+def test_registry():
+    from types import SimpleNamespace
+
+    from epoz.checks.registry import compare_registry
+    from epoz.checks.rules import Ctx, Res
+
+    note = file(NOTE + ", КПП 123456789")
+    note.role = "note"
+    ctx = Ctx(
+        None, None, SimpleNamespace(params={"draft": {"selected": "123456789012"}}), [note], None
+    )
+    res = Res()
+    compare_registry(ctx, res, note)
+    assert res.items[0]["status"] == "not_required"
+    reg = file("Выписка из ЕГРЮЛ\nООО «Альфа», ИНН 123456789012 КПП 123456788", 2)
+    reg.role = "registry"
+    ctx.files.append(reg)
+    compare_registry(ctx, res, note)
+    assert any("КПП" in i["label"] and i["status"] == "fail" for i in res.items)

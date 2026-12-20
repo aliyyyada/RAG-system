@@ -539,6 +539,8 @@ class Change(BaseModel):
     basis: Literal["6.6.2(39)", "other"] = "6.6.2(39)"
     selected: str = Field("", max_length=12)
     remove: int | None = None
+    links: dict[str, str] = Field(default_factory=dict)
+    fixes: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
 @router.post("/{run_id}/prepare")
@@ -649,7 +651,9 @@ async def _change(run, session, settings, change, upload):
         edits = [d.model_dump() for d in change.docs]
     files = await pkg.load_files(session, run)
     try:
-        draft = preparation.prepare(files, version, edits, change.basis, change.selected)
+        draft = preparation.prepare(
+            files, version, edits, change.basis, change.selected, change.links, change.fixes
+        )
     except ValueError as exc:
         raise _err(422, "segments", str(exc)) from None
     run.params = {**params, "version": version, "draft": draft}
