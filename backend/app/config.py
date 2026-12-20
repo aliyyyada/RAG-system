@@ -197,6 +197,7 @@ class Settings(BaseSettings):
     epoz_integration_token: SecretStr = SecretStr("")
     epoz_integration_public_url: str = ""
     epoz_mssql_connection_string: SecretStr = SecretStr("")
+    epoz_ens_mssql_connection_string: SecretStr = SecretStr("")
     epoz_mssql_connect_timeout: int = Field(10, ge=1)
     epoz_mssql_query_timeout: int = Field(60, ge=1)
     epoz_integration_ticket_ttl_seconds: int = Field(120, ge=1, le=600)

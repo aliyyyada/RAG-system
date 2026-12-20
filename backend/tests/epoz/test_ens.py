@@ -24,13 +24,15 @@ ROW = (
     "25.73",
     "25.73.30.000",
     "Ключи",
+    "Штука",
 )
 
 
 @pytest.fixture
 def db(monkeypatch):
     cfg = get_settings()
-    monkeypatch.setattr(cfg, "epoz_mssql_connection_string", SecretStr("test"))
+    monkeypatch.setattr(cfg, "epoz_mssql_connection_string", SecretStr("factory-test"))
+    monkeypatch.setattr(cfg, "epoz_ens_mssql_connection_string", SecretStr("ens-test"))
     monkeypatch.setattr(cfg, "epoz_use_llm", False)
     connect = MagicMock()
     monkeypatch.setattr(pyodbc, "connect", connect)
@@ -53,10 +55,14 @@ async def test_lookup(db, field, value):
     rows, error = await ens.lookup(db, field, value)
     assert not error and len(rows) == 1 and rows[0]["classifier"] == ""
     assert rows[0]["okpd_name"] == "Ключи"
+    assert rows[0]["unit"] == "Штука"
+    assert db.connect.call_args.args == ("ens-test",)
+    assert db.connect.call_args.kwargs["readonly"] is True
     await ens.lookup(db, field, value)
     db.cursor.execute.assert_called_once()
     sql, *args = db.cursor.execute.call_args.args
-    assert sql.startswith("SELECT DISTINCT TOP") and "[KODIFICATORS].[dbo].[К_ЕНС]" in sql
+    assert sql.startswith("SELECT DISTINCT TOP") and "[KODIFIKATORS].[dbo].[K_ЕНС]" in sql
+    assert "[ЕдиницыИзмерения]" in sql
     assert args == [value] * sql.count("?")
     db.connect.return_value.close.assert_called_once()
 
@@ -136,8 +142,8 @@ async def test_saved_result(client, check_env, tmp_path, monkeypatch, db):
             "Договор",
             "Договор поставки №1",
             [
-                ("№", "Код ЕНС", "Наименование ЕНС", "ОКПД2", "ОКВЭД2"),
-                ("1", "0012", "Ключ", "25.73.40.000", "25.73"),
+                ("№", "Код ЕНС", "Наименование ЕНС", "ОКПД2", "ОКВЭД2", "Ед. изм."),
+                ("1", "0012", "Ключ", "25.73.40.000", "25.73", "шт."),
             ],
         ),
     ]:
@@ -155,6 +161,8 @@ async def test_saved_result(client, check_env, tmp_path, monkeypatch, db):
     assert result["status"] == "fail", result
     entry = result["values"]["ens"][0]
     assert entry["reference"]["code"] == "0012" and entry["observed"]["okpd"] == "25.73.40.000"
+    assert entry["reference"]["unit"] == "Штука" and entry["observed"]["unit"] == "шт."
+    assert next(c for c in entry["checks"] if c["field"] == "unit")["status"] == "ok"
 
 
 async def test_linked_sources(db):
@@ -185,3 +193,45 @@ async def test_only_literal_quotes(db, monkeypatch):
     )
     ((pos, _),) = await ens.extract(db, document(1, source))
     assert pos.code == "0012" and pos.okpd == ROW[7]
+
+
+@pytest.mark.parametrize(
+    ("header", "actual", "expected", "status"),
+    [
+        ("Ед. изм.", "шт.", "Штука", "ok"),
+        ("ЕдиницыИзмерения", "килограмм", "кг", "ok"),
+        ("Базовая единица измерения", "м²", "кв. м", "ok"),
+        ("Наименование единицы измерения", "уп.", "Штука", "insufficient"),
+        ("Единица измерения", "г", "кг", "insufficient"),
+        ("Ед. изм.", "—", "Штука", "insufficient"),
+        ("Ед. изм.", "шт.", None, "insufficient"),
+    ],
+)
+async def test_units(db, header, actual, expected, status):
+    db.cursor.fetchmany.return_value = [(*ROW[:-1], expected)]
+    file = document(
+        1,
+        f"| Код ЕНС | Наименование ЕНС | {header} |\n|---|---|---|\n| 0012 | Ключ | {actual} |",
+        "contract",
+    )
+    res = Res()
+    ((pos, row),) = await ens.extract(db, file)
+    assert pos.name == "Ключ"
+    await ens.compare(db, res, file, pos, row, 1)
+    (entry,) = res.values["ens"]
+    assert entry["reference"]["unit"] == (expected or "")
+    unit = next(c for c in entry["checks"] if c["field"] == "unit")
+    assert unit["status"] == status
+
+
+async def test_ens_connection_required(db, monkeypatch):
+    monkeypatch.setattr(db.settings, "epoz_ens_mssql_connection_string", SecretStr(""))
+    rows, error = await ens.lookup(db, "code", "0012")
+    assert rows == [] and "EPOZ_ENS_MSSQL_CONNECTION_STRING" in error
+    db.connect.assert_not_called()
+
+
+async def test_unit_literal_text(db):
+    file = document(1, "Код ЕНС: 0012; Наименование: Ключ; Ед. изм.: шт.")
+    ((pos, _),) = await ens.extract(db, file)
+    assert pos.unit == "шт."

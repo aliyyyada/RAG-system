@@ -1228,12 +1228,6 @@ async def _ens(
         ]
         async for file, pos, row, index, linked in ens.grouped(ctx, sources, contract):
             await ens.compare(ctx, res, file, pos, row, index, linked)
-            if (
-                (file is contract or file.role == "contract")
-                and pos.name
-                and not ctx.cache.get("ens", {}).get("error")
-            ):
-                _ens_card(ctx, res, file, row, pos.name, unit_only=True)
         if not res.values.get("ens"):
             res.add("Сопоставление с ЕНС", INSUFFICIENT, "Позиции не извлечены.")
         return

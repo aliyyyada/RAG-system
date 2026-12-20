@@ -12,7 +12,7 @@ from epoz.checks.llm import ask_json
 from epoz.checks.rules import FAIL, INSUFFICIENT, MANUAL, OK
 from epoz.checks.textutil import norm_ws, sq
 
-SOURCE = "KODIFICATORS.dbo.К_ЕНС"
+SOURCE = "KODIFIKATORS.dbo.K_ЕНС"
 FIELDS = {
     "code": "код",
     "name": "наименование",
@@ -23,6 +23,7 @@ FIELDS = {
     "okved": "ОКВЭД2Код",
     "okpd": "ОКПД2Код",
     "okpd_name": "ОКПД2Наименование",
+    "unit": "ЕдиницыИзмерения",
 }
 COLUMNS = ", ".join(f"[{v}]" for v in FIELDS.values())
 
@@ -32,10 +33,10 @@ def select(cfg, field, value):
 
     columns = ("name", "full") if field == "name" else (field,)
     where = " OR ".join(f"[{FIELDS[k]}] = ?" for k in columns)
-    sql = f"SELECT DISTINCT TOP (21) {COLUMNS} FROM [KODIFICATORS].[dbo].[К_ЕНС] WHERE {where}"  # noqa: S608 - identifiers from FIELDS only
+    sql = f"SELECT DISTINCT TOP (21) {COLUMNS} FROM [KODIFIKATORS].[dbo].[K_ЕНС] WHERE {where}"  # noqa: S608 - identifiers from FIELDS only
     with closing(
         pyodbc.connect(
-            cfg.epoz_mssql_connection_string.get_secret_value(),
+            cfg.epoz_ens_mssql_connection_string.get_secret_value(),
             timeout=cfg.epoz_mssql_connect_timeout,
             readonly=True,
             autocommit=True,
@@ -62,14 +63,15 @@ async def lookup(ctx, field, value):
         return [], cache["error"]
     key = field, value
     if key not in cache:
+        if not cfg.epoz_ens_mssql_connection_string.get_secret_value().strip():
+            cache["error"] = "Настройте EPOZ_ENS_MSSQL_CONNECTION_STRING"
+            return [], cache["error"]
         try:
             import pyodbc
         except ImportError:
             cache["error"] = "Драйвер ODBC недоступен"
             return [], cache["error"]
         try:
-            if not cfg.epoz_mssql_connection_string.get_secret_value():
-                raise ConnectionError
             rows = await asyncio.wait_for(
                 asyncio.to_thread(select, cfg, field, value),
                 cfg.epoz_mssql_connect_timeout + cfg.epoz_mssql_query_timeout + 1,
@@ -105,15 +107,17 @@ class Position:
     okpd: str = ""
     okved: str = ""
     ntd: str = ""
+    unit: str = ""
 
 
 HEADERS = {
     "number": r"^(?:№|номер)",
     "code": r"^(?:код(?:по)?енс|енс$)",
-    "name": r"^(?:(?:полное)?наименование(?!.*(?:окпд|оквэд|поставщик|организац))|товар$|номенклатура$)",
+    "name": r"^(?:(?:полное)?наименование(?!.*(?:окпд|оквэд|поставщик|организац|единиц))|товар$|номенклатура$)",
     "okpd": r"^(?:код(?:по)?)?окпд",
     "okved": r"^(?:код(?:по)?)?оквэд",
     "ntd": r"^(?:нтд|гост|нормативн.*документ)",
+    "unit": r"^(?:(?:базовая|базовые|наименование)?единиц[аы]?измерения|ед\.?изм\.?|ед\.)(?:поенс|\(поенс\))?$",
 }
 
 
@@ -194,8 +198,9 @@ async def extract(ctx, file):
                 ("okpd", "ОКПД2"),
                 ("okved", "ОКВЭД2"),
                 ("ntd", "НТД"),
+                ("unit", r"(?:базовая\s+)?единиц[аы]\s+измерения|ед\.?\s*изм\.?"),
             ):
-                hits = re.findall(rf"\b{label}\s*[:№-]?\s*([^;\n,]+)", quote, re.I)
+                hits = re.findall(rf"\b(?:{label})\s*[:№-]?\s*([^;\n,]+)", quote, re.I)
                 if len(hits) == 1:
                     fields[key] = norm_ws(hits[0])
             if ("name" in fields or "code" in fields) and (
@@ -283,8 +288,33 @@ LABELS = (
     ("name", "2.4.2 Наименование ЕНС"),
     ("okpd", "2.4.4 ОКПД2"),
     ("okved", "2.4.5 ОКВЭД2"),
+    ("unit", "2.4.3 Единица измерения"),
     ("ntd", "НТД"),
 )
+
+
+# Only equivalent names/abbreviations, never conversion between different scales.
+UNIT_ALIASES = {
+    "шт": ("шт", "штука", "штуки", "штук"),
+    "кг": ("кг", "килограмм", "килограмма", "килограммов"),
+    "г": ("г", "грамм", "грамма", "граммов"),
+    "т": ("т", "тонна", "тонны", "тонн"),
+    "м": ("м", "метр", "метра", "метров"),
+    "мм": ("мм", "миллиметр", "миллиметра", "миллиметров"),
+    "см": ("см", "сантиметр", "сантиметра", "сантиметров"),
+    "м2": ("м2", "квм", "квадратныйметр", "квадратныхметров"),
+    "м3": ("м3", "кубм", "кубическийметр", "кубическихметров"),
+    "л": ("л", "литр", "литра", "литров"),
+    "мл": ("мл", "миллилитр", "миллилитра", "миллилитров"),
+    "уп": ("уп", "упак", "упаковка", "упаковки", "упаковок"),
+    "компл": ("компл", "комплект", "комплекта", "комплектов"),
+    "пара": ("пар", "пара", "пары"),
+}
+
+
+def unit_key(value):
+    key = sq(value).replace(".", "").replace("²", "2").replace("³", "3")
+    return next((canonical for canonical, aliases in UNIT_ALIASES.items() if key in aliases), key)
 
 
 async def check_field(ctx, res, result, file, pos, quote, key, label):
@@ -328,6 +358,13 @@ async def check_field(ctx, res, result, file, pos, quote, key, label):
                     and not file.scanned
                 ):
                     status, reason = FAIL, "Наименование описывает другой товар"
+    elif key == "unit":
+        if unit_key(actual) == unit_key(expected):
+            status, reason = OK, "Единица измерения совпадает"
+        elif file.scanned:
+            reason = "Проверьте распознавание единицы измерения"
+        else:
+            reason = "Единицы измерения различаются; проверьте акт альтернативных единиц"
     elif actual == expected or (key == "ntd" and sq(actual) == sq(expected)):
         status, reason = OK, "Значения совпадают"
     elif file.scanned or (

@@ -9,7 +9,7 @@ x-backend: &backend
     args:
       EPOZ_ACCEPT_ODBC_EULA: "${EPOZ_ACCEPT_ODBC_EULA:-N}"
   restart: unless-stopped
-  # Общий .env для API и worker, включая EPOZ_INTEGRATION_* и EPOZ_MSSQL_*.
+  # Общий .env для API и worker, включая EPOZ_INTEGRATION_*, EPOZ_MSSQL_* и EPOZ_ENS_MSSQL_*.
   env_file: .env
   environment: &backend-env
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
@@ -59,6 +59,7 @@ services:
       <<: *backend-env
       EPOZ_INTEGRATION_TOKEN: ""
       EPOZ_MSSQL_CONNECTION_STRING: ""
+      EPOZ_ENS_MSSQL_CONNECTION_STRING: ""
     restart: "no"
     command: ["alembic", "upgrade", "head"]
 
