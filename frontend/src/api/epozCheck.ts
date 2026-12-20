@@ -48,6 +48,8 @@ export interface CheckResult {
 }
 
 export interface CheckFile {
+  removable?: boolean
+  origin?: string
   format?: string
   classification?: { reason: string; evidence: string[] }
   id: number
@@ -68,12 +70,13 @@ export interface CheckRun {
   package_id?: number
   incomplete?: boolean
   id: number
-  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled'
+  status: 'queued' | 'preparing' | 'running' | 'done' | 'error' | 'cancelled'
   created_at: string
   finished_at: string | null
   error: string | null
   progress: { stage?: string; done?: number; total?: number; criteria_total?: number; current?: string | null }
   params: {
+    draft?: Draft
     customer_group?: 'I' | 'II' | null
     procurement_type?: ProcurementType | null
     procurement_basis?: string | null
@@ -97,7 +100,8 @@ export const checkApi = {
     form.append('names', JSON.stringify(names))
     return api<Record<string, string>>('/checks/guess-roles', { form })
   },
-  start: (form: FormData) => api<CheckRun>('/checks', { form }),
+  prepare: (id: number, form: FormData) => api<{version:number}>(`${runs()}/${id}/prepare`, { form }),
+  start: (form: FormData) => api<CheckRun>('/checks', { form, requestId: crypto.randomUUID() }),
   current: () => api<{ run: CheckRun | null }>('/checks/current'),
   preview: (runId: number, fileId: number) => api<{ text: string }>(`${runs()}/${runId}/files/${fileId}/text`),
   pdfPage: (runId: number, fileId: number, page: number, quote: string) =>
@@ -108,4 +112,55 @@ export const checkApi = {
   download: (runId: number, fileId: number, filename: string) =>
     downloadFile(`${runs()}/${runId}/files/${fileId}`, filename),
   clear: (id: number) => api<void>(`/checks/${id}`, { method: 'DELETE' }),
+}
+
+export interface Segment {
+  id: string
+  file: number
+  start: number
+  end: number
+  page: number
+  last: number
+  role: string
+  auto: string | null
+  confirmed: string | null
+  evidence: string
+  inn: string
+  inns: string[]
+  date: string
+  number: string
+  ocr: boolean
+  reviewed: boolean
+  amounts: {kind: string; value: string; vat: string; quote: string}[]
+}
+export interface Position {
+  id: string
+  doc: string
+  values: Record<string,string>
+  original: Record<string,string>
+  source: CheckQuote
+  table: number
+  row: number
+  ocr: boolean
+}
+export interface Draft {
+  version: number
+  basis: string
+  grounds: string[]
+  sole: boolean
+  roles: Record<string,string>
+  selected: string
+  suppliers: Record<string,string>
+  errors: string[]
+  offers: number
+  vendors: number
+  docs: Segment[]
+  matrix: {
+    base: string[]
+    labels: Record<string,string>
+    items: Record<string,Position>
+    links: Record<string,string>
+    fixes: Record<string,Record<string,string>>
+    comparisons: {base:string|null; item:string|null; doc:string; manual:boolean; issue:string; diff:Record<string,string[]>}[]
+  }
 }

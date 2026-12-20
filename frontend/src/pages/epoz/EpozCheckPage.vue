@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import StateBlock from '@/components/StateBlock.vue'
+import PreparationPanel from './PreparationPanel.vue'
 import CheckEvidence from './CheckEvidence.vue'
 import AppDialog from '@/components/ui/AppDialog.vue'
 import FormError from '@/components/ui/FormError.vue'
@@ -10,10 +11,6 @@ import { useRouter } from 'vue-router'
 import { integrated, checkApi, type CheckConfig, type CheckResult, type CheckRun, type CheckStatus, type ProcurementType } from '@/api/epozCheck'
 import { formatDateTime } from '@/utils/format'
 
-// Проверка закупочного пакета по ЕПоЗ. Пользователь загружает файлы, у каждого видна роль
-// (подсказана по имени, её можно поменять), у КП — переключатель «победитель». Данные живут
-// только в сессии: при выходе, по простою или кнопкой «Очистить» всё стирается.
-// Результат носит рекомендательный характер: решение остаётся за специалистом.
 interface Row {
   key: number
   file: File
@@ -33,10 +30,6 @@ const stages: Record<string, string> = {
 let seq = 1
 const cfg = ref<CheckConfig | null>(null)
 const rows = ref<Row[]>([])
-const winnerKey = ref<number | null>(null)
-const procurementType = ref<ProcurementType | ''>('')
-const winnerName = ref('')
-const procurementBasis = ref('')
 const procurementLabels: Record<ProcurementType, string> = {
   sole_supplier: 'Единственный поставщик',
   competitive: 'Конкурентная закупка',
@@ -47,6 +40,7 @@ const busy = ref(false)
 const dragging = ref(false)
 const showResults = ref(false)
 const onlyIssues = ref(false)
+const filterStatus = ref('')
 const openCode = ref<string | null>(null)
 const evidenceFileId = ref<number | null>(null)
 let timer: number | undefined
@@ -76,6 +70,7 @@ const percent = computed(() => {
 const stageText = computed(() => {
   const r = run.value
   if (!r) return ''
+  if (r.status === 'preparing') return 'Проверьте документы и подтвердите поставщика'
   if (r.status === 'queued') return 'В очереди на проверку…'
   if (r.status === 'error') return 'Проверка не удалась'
   if (r.status === 'done') return 'Проверка завершена'
@@ -140,13 +135,7 @@ async function add(files: File[]) {
   const room = cfg.value.limits.max_files - rows.value.length
   if (files.length > room) error.value = `В пакете не больше ${cfg.value.limits.max_files} файлов`
   const take = files.slice(0, Math.max(0, room))
-  let guess: Record<string, string> = {}
-  try {
-    guess = await checkApi.guessRoles(take.map((f) => f.name))
-  } catch {
-    /* роли выберет пользователь */
-  }
-  for (const f of take) rows.value.push({ key: seq++, file: f, role: guess[f.name] ?? 'other' })
+  for (const f of take) rows.value.push({ key: seq++, file: f, role: 'other' })
   rows.value.sort((a, b) => a.file.name.localeCompare(b.file.name, 'ru', { numeric: true }))
 }
 const onPick = (e: Event) => {
@@ -160,14 +149,11 @@ const onDrop = (e: DragEvent) => {
 }
 function remove(key: number) {
   rows.value = rows.value.filter((r) => r.key !== key)
-  if (winnerKey.value === key) winnerKey.value = null
 }
-function setRole(r: Row, role: string) {
-  r.role = role
-  if (role !== 'kp' && winnerKey.value === r.key) winnerKey.value = null
+async function refreshDraft() {
+  await loadRun()
+  if (active.value) schedule()
 }
-const kpRows = computed(() => rows.value.filter((r) => r.role === 'kp'))
-
 async function start() {
   if (!rows.value.length) return
   if (run.value && !window.confirm('Прежняя проверка и её данные будут удалены. Продолжить?')) return
@@ -179,19 +165,11 @@ async function start() {
       form.append('files', r.file)
       form.append('roles', r.role)
     })
-    form.append('winner', String(rows.value.findIndex((r) => r.key === winnerKey.value)))
-    if (procurementType.value) form.append('procurement_type', procurementType.value)
-    form.append('winner_name', winnerName.value.trim())
-    form.append('procurement_basis', procurementBasis.value.trim())
     run.value = await checkApi.start(form)
     openCode.value = null
     evidenceFileId.value = null
     onlyIssues.value = false
     rows.value = []
-    winnerKey.value = null
-    procurementType.value = ''
-    winnerName.value = ''
-    procurementBasis.value = ''
     showResults.value = false
     schedule()
   } catch (e) {
@@ -217,6 +195,7 @@ async function clear() {
 const blocks = computed(() => {
   const out: { block: number; title: string; items: CheckResult[] }[] = []
   for (const r of run.value?.results ?? []) {
+    if (filterStatus.value && r.status !== filterStatus.value) continue
     if (onlyIssues.value && (r.status === 'ok' || r.status === 'not_required')) continue
     let b = out.find((x) => x.block === r.block)
     if (!b) out.push((b = { block: r.block, title: r.block_title, items: [] }))
@@ -308,29 +287,12 @@ async function exportReport(id: number) {
     <StateBlock v-if="cfg && !cfg.ready" icon="lock" tone="warn" title="Проверка сейчас недоступна" :text="cfg.reason ?? ''" />
 
     <template v-else-if="cfg || external">
-      <div v-if="cfg && !external" class="card" style="margin-bottom: 16px">
+      <div v-if="cfg && !external && !active && run?.status !== 'preparing'" class="card" style="margin-bottom: 16px">
         <div class="card-h">
           <h3 class="grow">Пакет документов</h3>
           <span class="small muted">Файлы видны только вам и удаляются при выходе из системы</span>
         </div>
         <div class="card-b">
-          <div class="procurement-fields">
-            <label>
-              Тип закупки
-              <select v-model="procurementType" class="select">
-                <option value="">Не указан</option>
-                <option v-for="(label, value) in procurementLabels" :key="value" :value="value">{{ label }}</option>
-              </select>
-            </label>
-            <label>
-              Победитель или выбранный поставщик
-              <input v-model="winnerName" class="select" type="text" maxlength="250" placeholder="Название организации" />
-            </label>
-            <label>
-              Основание закупки
-              <input v-model="procurementBasis" class="select" type="text" maxlength="250" placeholder="Например, п. 6.6.2(39) ЕПоЗ" />
-            </label>
-          </div>
           <label class="dropzone" :class="{ on: dragging }" data-testid="check-drop" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="onDrop">
             <AppIcon name="down" />
             <div>
@@ -340,31 +302,18 @@ async function exportReport(id: number) {
             <input type="file" multiple accept=".pdf,.docx,.doc,.tif,.tiff,.png,.jpg,.jpeg" style="display: none" data-testid="check-file" @change="onPick" />
           </label>
 
-          <p class="small muted" style="margin-top: 8px">Для сверки реквизитов поставщика добавьте PDF-выписку и укажите роль «Выписка ЕГРЮЛ».</p>
-
           <table v-if="rows.length" class="tbl" style="margin-top: 12px" data-testid="check-files">
-            <thead><tr><th>Файл</th><th style="width: 280px">Роль в пакете</th><th style="width: 130px">Победитель КП</th><th style="width: 40px"></th></tr></thead>
+            <thead><tr><th>Файл</th><th style="width: 40px"></th></tr></thead>
             <tbody>
               <tr v-for="r in rows" :key="r.key">
                 <td>{{ r.file.name }} <span class="small muted">({{ Math.max(1, Math.round(r.file.size / 1024)) }} КБ)</span></td>
-                <td>
-                  <select class="select" :value="r.role" :aria-label="'Роль файла ' + r.file.name" @change="setRole(r, ($event.target as HTMLSelectElement).value)">
-                    <option v-for="o in cfg.roles" :key="o.key" :value="o.key">{{ o.label }}</option>
-                  </select>
-                </td>
-                <td>
-                  <label v-if="r.role === 'kp'" class="small"><input v-model="winnerKey" type="radio" name="winner" :value="r.key" /> победитель</label>
-                </td>
                 <td><button class="icon-btn" type="button" aria-label="Убрать файл" @click="remove(r.key)"><AppIcon name="x" /></button></td>
               </tr>
             </tbody>
           </table>
-          <p v-if="kpRows.length > 1" class="small muted" style="margin-top: 8px">
-            Отметьте победителя среди коммерческих предложений: от него зависит критерий «Соответствие договора КП».
-          </p>
           <div style="margin-top: 14px; display: flex; gap: 12px; align-items: center">
             <button class="btn btn-primary" type="button" data-testid="check-start" :disabled="busy || !rows.length || active" @click="start">
-              <AppIcon name="check" />Проверить
+              <AppIcon name="check" />Подготовить пакет
             </button>
             <span v-if="cfg.customer_group" class="small muted">Группа заказчика: {{ cfg.customer_group }}</span>
           </div>
@@ -377,14 +326,15 @@ async function exportReport(id: number) {
           <span class="small muted">{{ formatDateTime(run.created_at) }}</span>
         </div>
         <div class="card-b">
-          <div v-if="!external && run.status !== 'done'" class="progress" style="margin-bottom: 8px"><i :style="{ width: percent + '%' }"></i></div>
-          <div class="small" style="margin-bottom: 12px" data-testid="check-stage">{{ stageText }}<template v-if="!external && run.status !== 'done'"> · {{ percent }}%</template></div>
+          <div v-if="!external && active" class="progress" style="margin-bottom: 8px"><i :style="{ width: percent + '%' }"></i></div>
+          <div class="small" style="margin-bottom: 12px" data-testid="check-stage">{{ stageText }}<template v-if="!external && active"> · {{ percent }}%</template></div>
           <FormError :message="run.error" />
-          <div v-if="external" class="small">
+          <PreparationPanel v-if="run.params.draft && !active" :key="run.id + '-' + run.params.draft.version" :run="run" :draft="run.params.draft" @changed="refreshDraft" />
+          <div v-if="external && run.status !== 'preparing'" class="small">
             <p>Тип закупки — {{ run.params.procurement_type ? procurementLabels[run.params.procurement_type] : 'не определён' }} · Основание — {{ run.params.procurement_basis || 'не установлено' }} · Победитель — {{ winnerLabel }}</p>
             <p v-if="run.incomplete" class="badge b-warn">Данные неполные. Проверьте ошибки чтения и роли в списке файлов.</p>
           </div>
-          <details class="file-details" :open="external || run.status !== 'done'">
+          <details v-if="run.status !== 'preparing'" class="file-details" :open="external || run.status !== 'done'">
             <summary>Обработка файлов</summary>
           <table class="tbl" style="margin-bottom: 14px">
             <thead><tr><th>Файл</th><th>Роль</th><th>Что распознано</th></tr></thead>
@@ -442,6 +392,7 @@ async function exportReport(id: number) {
               {{ count }} {{ st(status).text }}
             </span>
           </div>
+          <select class="select" v-model="filterStatus" aria-label="Статус проверки"><option value="">Все статусы</option><option v-for="(_, key) in STATUS" :key="key" :value="key">{{ STATUS[key].text }}</option></select>
           <label class="report-filter small"><input v-model="onlyIssues" type="checkbox" /> Только замечания</label>
         </div>
         <div class="report-layout">

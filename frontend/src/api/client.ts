@@ -91,6 +91,7 @@ type RequestInit = {
   method?: string
   body?: unknown
   form?: FormData
+  requestId?: string
   query?: Record<string, unknown>
   signal?: AbortSignal
 }
@@ -105,6 +106,7 @@ async function request(path: string, init: RequestInit, accept = 'application/js
 
   const send = () => {
     const headers: Record<string, string> = { Accept: accept }
+    if (init.requestId) headers['Idempotency-Key'] = init.requestId
     if (init.body !== undefined) headers['Content-Type'] = 'application/json'
     if (!external && accessToken) headers.Authorization = `Bearer ${accessToken}`
     // FormData (загрузка файла): Content-Type с границей частей браузер ставит сам.
