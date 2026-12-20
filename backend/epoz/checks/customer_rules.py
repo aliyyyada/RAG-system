@@ -1405,6 +1405,10 @@ def _invoice_key(value: str) -> str:
 
 def _offer_sections(ctx: Ctx):
     for file in ctx.files:
+        if file.logical_id:
+            if file.ok and file.role == "kp":
+                yield file, file.text
+            continue
         if not file.ok or file.role not in {"kp", "note", "other"}:
             continue
         pages: dict[int | None, list[str]] = {}

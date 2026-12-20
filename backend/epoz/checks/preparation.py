@@ -303,9 +303,9 @@ def logical(files, docs, winner=""):
             role=d["kind"],
             role_detected=d["auto"],
             role_unresolved=not (d["auto"] or d["confirmed"]),
-            is_winner=bool(winner and d["inn"] == winner and d["kind"] == "kp"),
+            is_winner=bool(winner and d["inns"] == [winner] and d["kind"] == "kp"),
             logical_id=d["id"],
-            supplier_inn=d["inn"],
+            supplier_inn=d["inn"] if len(d["inns"]) == 1 else "",
         )
         fd.extracted = extract_file(fd)
         out.append(fd)
@@ -426,7 +426,7 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
     amounts = {key: [] for key in ("note", "contract", "nmc", "kp")}
     for d in docs:
         for a in d["amounts"]:
-            if a["kind"] != "kp" or (selected and selected == d["inn"]):
+            if a["kind"] != "kp" or (selected and [selected] == d["inns"]):
                 amounts[a["kind"]].append({**a, "document": d["id"]})
     return dict(
         amounts=amounts,

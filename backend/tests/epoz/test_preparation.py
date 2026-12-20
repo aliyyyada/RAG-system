@@ -181,3 +181,29 @@ def test_explicit_split():
     assert "Количество 2 = 2" in result["comparisons"][0]["issue"]
     with pytest.raises(ValueError):
         pair([whole], [A, A], sets=[group, group])
+
+
+def test_unreviewed_attachment_cannot_prove_absence():
+    from types import SimpleNamespace
+
+    from epoz.checks.positions import contribute
+    from epoz.checks.rules import Res
+
+    attachment = file(KP, 2)
+    attachment.ocr_pages = 1
+    draft = prepare([file(NOTE), attachment], 1)
+    ctx = SimpleNamespace(run=SimpleNamespace(params={"draft": draft}))
+    res = Res()
+    res.add("Приложение", "fail", "Не найдено")
+    contribute(ctx, res, "1.1")
+    assert res.status == "insufficient"
+
+
+def test_binding_does_not_prove_ambiguous_seller():
+    from epoz.checks.preparation import logical
+
+    offer = file(KP + "ИНН 1111111111", 2)
+    files = [file(NOTE), offer]
+    d = prepare(files, 1, [{"file": 2, "start": 0, "inn": "123456789012"}])
+    assert not logical(files, d["docs"], d["selected"])[1].is_winner
+    assert not d["amounts"]["kp"]

@@ -415,7 +415,6 @@ def contribute(ctx, res, code):
         if not seen:
             res.add("Матрица позиций", "insufficient", "Нет сопоставимых строк документов.")
     relevant = {
-        "1.1": {"note", "registry", "contract"},
         "1.2": {"conditions", "note"},
         "1.3": {"contract", "conditions"},
         "2.1": {"competition", "conditions"},
