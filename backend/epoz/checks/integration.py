@@ -109,7 +109,11 @@ async def launch(
         raise error(409, "Нет действующей редакции ЕПОЗ")
     run = None
     key = digest(idempotency_key) if idempotency_key else None
-    signature = digest(body.model_dump_json())
+    signature = digest(
+        body.model_dump_json(
+            exclude={k for k in ("supplier_inn", "amount_hint") if getattr(body, k) is None}
+        )
+    )
     if key:
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:k,0))"), {"k": key}

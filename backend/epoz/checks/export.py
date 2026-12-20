@@ -170,7 +170,7 @@ def build_report(run: dict[str, Any]) -> bytes:
                 (
                     line["base"],
                     line["doc"],
-                    line["item"],
+                    ", ".join(line["group"]) if line.get("group") else line["item"],
                     "Вручную" if line["manual"] else "Автоматически",
                     line["issue"] or describe(line["diff"]),
                 ),

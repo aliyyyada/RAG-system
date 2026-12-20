@@ -235,3 +235,23 @@ async def test_unit_literal_text(db):
     file = document(1, "Код ЕНС: 0012; Наименование: Ключ; Ед. изм.: шт.")
     ((pos, _),) = await ens.extract(db, file)
     assert pos.unit == "шт."
+
+
+async def test_prepared_matrix_queries_every_code(db):
+    from epoz.checks import positions, preparation
+    from tests.epoz.test_preparation import file, table
+
+    files = [
+        file(
+            "Договор поставки\n"
+            + table(["0012 | Ключ | 1 | штука | 10", "0013 | Болт | 2 | шт | 20"])
+        )
+    ]
+    draft = preparation.prepare(files, 1)
+    db.run = SimpleNamespace(params={"draft": draft})
+    db.files = preparation.logical(files, draft["docs"])
+    db.cursor.fetchmany.side_effect = [[ROW], [("0013", "Болт", *ROW[2:])]]
+    res = Res()
+    await positions.check_ens(db, res)
+    assert [r["reference"]["code"] for r in res.values["ens"]] == ["0012", "0013"]
+    assert db.cursor.fetchmany.call_count == 2

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import re
@@ -175,7 +176,7 @@ async def start_check(
         if previous:
             return await service.serialize_run(session, previous)
     # Одна текущая проверка: прежние данные пользователя удаляются.
-    await service.delete_user_runs(session, settings, user.id)
+    prior = list(await session.scalars(select(CheckRun.id).where(CheckRun.user_id == user.id)))
     run = CheckRun(
         user_id=user.id,
         session_id=principal.session_id,
@@ -202,6 +203,7 @@ async def start_check(
         for i, (f, role) in enumerate(zip(files, roles, strict=True)):
             name = (f.filename or f"file{i}").replace("/", "_").replace("\\", "_")[:500]
             tmp = folder / f"{i}.part"
+            hasher = hashlib.sha256()
             size = 0
             with tmp.open("wb") as out:
                 while chunk := await f.read(1 << 16):
@@ -212,12 +214,11 @@ async def start_check(
                             "too_large",
                             f"Файл «{name}» больше {settings.check_max_file_mb} МБ",
                         )
+                    hasher.update(chunk)
                     out.write(chunk)
             if size == 0:
                 raise _err(422, "empty", f"Файл «{name}» пустой")
-            import hashlib
-
-            digest = hashlib.sha256(await asyncio.to_thread(tmp.read_bytes)).digest()
+            digest = hasher.digest()
             if digest in seen:
                 raise _err(409, "duplicate", "Повтор файла в пакете")
             seen.add(digest)
@@ -238,6 +239,7 @@ async def start_check(
                     path=str(path),
                     size=size,
                     role="other" if PROFILE else role,
+                    external_meta={"manual": True} if PROFILE else None,
                     is_winner=(i == winner and not PROFILE),
                 )
             )
@@ -245,6 +247,8 @@ async def start_check(
         await session.rollback()
         shutil.rmtree(folder, ignore_errors=True)
         raise
+    for previous_id in prior:
+        await service.delete_run(session, settings, previous_id)
     await write_audit(
         session,
         "epoz.check_start",
@@ -304,6 +308,8 @@ async def external_download_report(run: integration.RunDep, session: SessionDep)
 
 
 async def _report(run: CheckRun, session: SessionDep) -> Response:
+    if run.params.get("workflow") and run.status != "done":
+        raise _err(409, "report", "Отчёт ещё не готов")
     data = await service.serialize_run(session, run)
     await service.touch(session, run.id)
     await session.commit()
@@ -539,6 +545,7 @@ class Change(BaseModel):
     basis: Literal["6.6.2(39)", "other"] = "6.6.2(39)"
     selected: str = Field("", max_length=12)
     remove: int | None = None
+    sets: list[list[str]] = Field(default_factory=list)
     links: dict[str, str] = Field(default_factory=dict)
     fixes: dict[str, dict[str, str]] = Field(default_factory=dict)
 
@@ -573,7 +580,14 @@ async def external_prepare(
 
 
 async def _change(run, session, settings, change, upload):
-    await session.refresh(run, with_for_update=True)
+    locked = await session.scalar(
+        select(CheckRun)
+        .where(CheckRun.id == run.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if not locked:
+        raise _err(404, "not_found", "Проверка удалена")
     params = run.params
     if run.status != "preparing" or params.get("version") != change.version:
         raise _err(409, "stale", "Версия пакета изменилась. Обновите страницу.")
@@ -641,6 +655,13 @@ async def _change(run, session, settings, change, upload):
         await session.delete(row)
         await session.flush()
         edits = [d for d in draft["docs"] if d["file"] != row.id]
+        change.selected = ""
+        change.basis = draft["basis"]
+        change.sets = []
+        change.links = {}
+        change.fixes = {
+            k: v for k, v in draft["matrix"]["fixes"].items() if not k.startswith(str(row.id) + ":")
+        }
     else:
         if (
             not change.docs
@@ -651,8 +672,16 @@ async def _change(run, session, settings, change, upload):
         edits = [d.model_dump() for d in change.docs]
     files = await pkg.load_files(session, run)
     try:
-        draft = preparation.prepare(
-            files, version, edits, change.basis, change.selected, change.links, change.fixes
+        draft = await asyncio.to_thread(
+            preparation.prepare,
+            files,
+            version,
+            edits,
+            change.basis,
+            change.selected,
+            change.links,
+            change.fixes,
+            change.sets,
         )
     except ValueError as exc:
         raise _err(422, "segments", str(exc)) from None

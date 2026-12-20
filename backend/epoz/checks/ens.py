@@ -351,13 +351,19 @@ async def check_field(ctx, res, result, file, pos, quote, key, label):
                     },
                 )
                 if isinstance(answer, dict) and answer.get("answer") == "same":
-                    status, reason = OK, "Смысловое совпадение по оценке модели"
+                    status, reason = (
+                        INSUFFICIENT,
+                        "Модель предлагает совпадение. Подтвердите обозначение по исходным данным",
+                    )
                 elif (
                     isinstance(answer, dict)
                     and answer.get("answer") == "different"
                     and not file.scanned
                 ):
-                    status, reason = FAIL, "Наименование описывает другой товар"
+                    status, reason = (
+                        INSUFFICIENT,
+                        "Модель указывает на различие. Сверьте исходные наименования",
+                    )
     elif key == "unit":
         if unit_key(actual) == unit_key(expected):
             status, reason = OK, "Единица измерения совпадает"

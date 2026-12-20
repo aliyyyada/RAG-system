@@ -48,6 +48,7 @@ export interface CheckResult {
 }
 
 export interface CheckFile {
+  warnings?: string[]
   removable?: boolean
   origin?: string
   format?: string
@@ -101,7 +102,7 @@ export const checkApi = {
     return api<Record<string, string>>('/checks/guess-roles', { form })
   },
   prepare: (id: number, form: FormData) => api<{version:number}>(`${runs()}/${id}/prepare`, { form }),
-  start: (form: FormData) => api<CheckRun>('/checks', { form, requestId: crypto.randomUUID() }),
+  start: (form: FormData) => api<CheckRun>('/checks', { form, requestId: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-') }),
   current: () => api<{ run: CheckRun | null }>('/checks/current'),
   preview: (runId: number, fileId: number) => api<{ text: string }>(`${runs()}/${runId}/files/${fileId}/text`),
   pdfPage: (runId: number, fileId: number, page: number, quote: string) =>
@@ -161,6 +162,7 @@ export interface Draft {
     items: Record<string,Position>
     links: Record<string,string>
     fixes: Record<string,Record<string,string>>
-    comparisons: {base:string|null; item:string|null; doc:string; manual:boolean; issue:string; diff:Record<string,string[]>}[]
+    sets: string[][]
+    comparisons: {group?:string[]; suggestion?:{id:string;left:string;right:string}; base:string|null; item:string|null; doc:string; manual:boolean; issue:string; diff:Record<string,string[]>}[]
   }
 }

@@ -141,6 +141,8 @@ async def _classify(
     for i, fd in enumerate(files):
         async with sm() as s, s.begin():
             cf = await s.get(CheckFile, fd.id)
+            if cf is None:
+                return
             meta = dict(cf.external_meta or {})
             if fd.parse_status == "done" and not fd.ok:
                 fd.parse_status = cf.parse_status = "error"
@@ -175,14 +177,8 @@ async def _classify(
             return
         if run.params.get("workflow"):
             old = run.params.get("draft", {})
-            draft = preparation.prepare(
-                files,
-                run.params["version"],
-                old.get("docs"),
-                old.get("basis", preparation.BASIS),
-                links=old.get("matrix", {}).get("links"),
-                fixes=old.get("matrix", {}).get("fixes"),
-            )
+            draft = await asyncio.to_thread(preparation.refresh, files, run.params["version"], old)
+            await positions.suggest(settings, draft["matrix"])
             run.params = {
                 **run.params,
                 "draft": draft,

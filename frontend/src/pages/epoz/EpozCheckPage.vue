@@ -168,6 +168,7 @@ async function start() {
     run.value = await checkApi.start(form)
     openCode.value = null
     evidenceFileId.value = null
+    filterStatus.value = ''
     onlyIssues.value = false
     rows.value = []
     showResults.value = false
@@ -210,12 +211,12 @@ const reportCounts = computed(() => {
     { status: 'ok', count: counts.ok },
     { status: 'fail', count: counts.fail },
     { status: 'warn', count: counts.warn },
-    { status: 'insufficient', count: (counts.insufficient ?? 0) + (counts.clarify ?? 0) + (counts.manual ?? 0) },
+    { status: 'insufficient', count: counts.insufficient ?? 0 },
+    { status: 'clarify', count: counts.clarify ?? 0 },
+    { status: 'manual', count: counts.manual ?? 0 },
     { status: 'not_required', count: counts.not_required ?? 0 },
   ] as const
 })
-const statusForReport = (status: CheckStatus | null) =>
-  st(status === 'manual' || status === 'clarify' ? 'insufficient' : status)
 const requirementText = (result: CheckResult) =>
   result.description.replace(/^Инструкция «Проверка\(1\)\.docx», п\. [\d.]+\. /u, '')
 const resultSummary = (result: CheckResult) => {
@@ -402,7 +403,7 @@ async function exportReport(id: number) {
               <div v-for="r in b.items" :key="r.code" class="crit" :data-testid="'crit-' + r.code">
                 <button class="crit-h" type="button" :aria-expanded="selectedResult?.code === r.code" @click="toggle(r.code)">
                   <span class="crit-title">{{ r.code }} {{ r.title }}</span>
-                  <span class="badge" :class="statusForReport(r.status).cls">{{ statusForReport(r.status).text }}</span>
+                  <span class="badge" :class="st(r.status).cls">{{ st(r.status).text }}</span>
                   <span v-if="r.summary" class="crit-summary small">{{ resultSummary(r) }}</span>
                 </button>
                 <div v-if="selectedResult?.code === r.code" class="crit-b small">
@@ -452,8 +453,6 @@ async function exportReport(id: number) {
 </template>
 
 <style scoped>
-.procurement-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px; }
-.procurement-fields label { display: grid; gap: 5px; }
 .file-details { margin-bottom: 14px; }
 summary { cursor: pointer; }
 .report-header { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 12px 24px; padding-bottom: 16px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }

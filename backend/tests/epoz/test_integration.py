@@ -282,6 +282,12 @@ async def test_flow(client, epoz_env, tmp_path, monkeypatch, caplog):
     await _execute(rid)
     finished = (await client.get(path)).json()
     assert finished["status"] == "done" and len(finished["results"]) == 41
+    assert not any(
+        "Не удалось проверить автоматически" in r["summary"] for r in finished["results"]
+    )
+    assert all(
+        "недоступна" in r["summary"] for r in finished["results"] if r["code"].startswith("3.")
+    )
     async with sm() as s:
         assert (
             await s.scalar(text("select count(*) from check_results where run_id=:id"), {"id": rid})

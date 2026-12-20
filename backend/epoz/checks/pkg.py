@@ -75,6 +75,10 @@ class FileData:
     supplier_inn: str = ""
 
     @property
+    def identity(self) -> str:
+        return self.logical_id or str(self.id)
+
+    @property
     def ok(self) -> bool:
         return self.parse_status == "done" and bool(self.text.strip())
 
@@ -187,6 +191,7 @@ async def ingest_file(
             )
         )
     doc.chunk_count = len(drafts)
+    cf.external_meta = {**(cf.external_meta or {}), "format": kind, "warnings": parsed.warnings}
     cf.document_id = doc.id
     cf.parse_status = "done"
     cf.pages = parsed.pages
@@ -213,7 +218,7 @@ async def load_files(session: AsyncSession, run: CheckRun) -> list[FileData]:
             ocr_pages=cf.ocr_pages,
             pages=cf.pages,
             extracted=dict(cf.extracted or {}),
-            role_unresolved=cf.external_meta is not None and not cf.role_detected,
+            role_unresolved=run.package_id is not None and not cf.role_detected,
         )
         if cf.document_id is not None:
             chunks = list(

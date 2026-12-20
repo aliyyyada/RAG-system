@@ -202,6 +202,7 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
         )
     edition = await loader.get_active(session)
     external = {}
+    draft = run.params.get("draft")
     if run.package_id is not None:
         stage = (run.progress or {}).get("stage", "queued")
         external = {
@@ -217,7 +218,14 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
             ),
             "incomplete": any(
                 f.parse_status == "error"
-                or (stage in ("processing", "completed") and not f.role_detected)
+                or (stage in ("processing", "completed") and not draft and not f.role_detected)
+                or (
+                    draft
+                    and any(
+                        d["file"] == f.id and not (d["confirmed"] or d["auto"])
+                        for d in draft["docs"]
+                    )
+                )
                 for f in files
             ),
         }
@@ -256,12 +264,13 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
                         "classification": (f.external_meta or {}).get("classification"),
                         "external_id": (f.external_meta or {}).get("external_id"),
                     }
-                    if run.package_id
+                    if run.package_id or run.params.get("workflow")
                     else {}
                 ),
                 "role_detected": f.role_detected,
                 "role_detected_label": ROLES.get(f.role_detected or "", None),
                 "is_winner": f.is_winner,
+                "warnings": (f.external_meta or {}).get("warnings", []),
                 "parse_status": f.parse_status,
                 "parse_error": f.parse_error,
                 "pages": f.pages,

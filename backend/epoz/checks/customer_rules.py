@@ -151,7 +151,11 @@ def _registry(ctx: Ctx, res: Res, note: FileData) -> None:
 
         compare_registry(ctx, res, note)
         return
-    sources = [f for f in ctx.files if f.ok and f.id != note.id and _match(REGISTRY, f.text[:4000])]
+    sources = [
+        f
+        for f in ctx.files
+        if f.ok and f.identity != note.identity and _match(REGISTRY, f.text[:4000])
+    ]
     unresolved = [file for file in ctx.files if file.role == "registry" and file not in sources]
     for file in unresolved:
         res.add(
@@ -435,7 +439,7 @@ def _attachment_texts(ctx: Ctx, note: FileData | None):
         if not file.ok:
             continue
         text = file.source_text or file.text
-        if note is not None and file.id == note.id:
+        if note is not None and file.identity == note.identity:
             listing = _match(DECLARED_ATTACHMENTS, text)
             if listing:
                 # Перечень приложений даёт ссылку на документ. Его текст ищем отдельно.
@@ -459,7 +463,7 @@ def _find_request(ctx: Ctx, note: FileData | None) -> tuple[FileData, str] | Non
                     )[0]
                     file = replace(file, text=clean_text(section))
                 return file, clean_text(body[0])
-        if file.role == "request" and (note is None or file.id != note.id):
+        if file.role == "request" and (note is None or file.identity != note.identity):
             return file, ""
     return None
 
@@ -1286,7 +1290,7 @@ def _ens_card(
 ) -> None:
     cards = []
     for file in ctx.files:
-        if not file.ok or file.id == contract.id:
+        if not file.ok or file.identity == contract.identity:
             continue
         if not _match(r"^.*(?:карточка.*(?:ЕНС|номенклатуры)|выгрузка.*ЕНС).*$", file.text[:2500]):
             continue
@@ -1342,12 +1346,14 @@ def _ens_card(
             for candidate, (position_name, value) in _column_rows(
                 file, (r"^наименование|^товар$|^номенклатура$", rf"^{classifier.lower()}2?$")
             ):
-                if sq(position_name) != sq(name) or (file.id == contract.id and candidate != row):
+                if sq(position_name) != sq(name) or (
+                    file.identity == contract.identity and candidate != row
+                ):
                     continue
                 actual.update(re.findall(rf"(?<![.\d]){syntax}(?![.\d])", value))
                 scanned_values |= file.scanned
                 _row_evidence(res, file, candidate)
-            if file.id != contract.id:
+            if file.identity != contract.identity:
                 for table in file.tables:
                     for candidate in table:
                         names = [
@@ -1415,8 +1421,12 @@ def _offer_sections(ctx: Ctx):
 def _offer_records(ctx: Ctx):
     if any(f.logical_id for f in ctx.files):
         for f in ctx.role("kp"):
-            if f.ok and f.supplier_inn and OFFER_HEADER.search(f.text):
-                yield f, f.supplier_inn, f.text, OFFER_HEADER.search(f.text)[0]
+            header = OFFER_HEADER.search(f.text) or _match(
+                r"^(?:КП\s*№|ценовое предложение|коммерческое предложение|сч[её]т\s*№)[^\n]*",
+                f.text,
+            )
+            if f.ok and f.supplier_inn and header:
+                yield f, f.supplier_inn, f.text, header[0]
         return
     for file, section in _offer_sections(ctx):
         headers = list(OFFER_HEADER.finditer(section))
@@ -1531,6 +1541,9 @@ def _threshold(
     _evidence(res, note, basis.group(0))
     amount_match = _match(r"НМЦ\s+договора\s*:\s*([\d ,.]+)\s*руб", note.text)
     amount = parse_ru_number(amount_match[1]) if amount_match else None
+    prepared = (ctx.run.params or {}).get("draft", {}).get("amounts", {}).get("note", [])
+    if prepared:
+        amount = Decimal(prepared[0]["value"])
     if amount is None:
         res.add("Методика НМЦ", INSUFFICIENT, "В записке не удалось подтвердить сумму закупки.")
         return
@@ -1541,7 +1554,7 @@ def _threshold(
             "Сумма закупки не ниже 500 000 руб. Уточните применимую методику.",
         )
         return
-    _evidence(res, note, amount_match[0])
+    _evidence(res, note, prepared[0]["quote"] if prepared else amount_match[0])
     _reference(
         res,
         "Методические рекомендации к приказу №512к от 28.05.2024",
@@ -2468,7 +2481,7 @@ async def _check_delivery_conditions(
             )
     if (
         allow_model
-        and conditions.id != contract.id
+        and conditions.identity != contract.identity
         and await compare_delivery(ctx.settings, res, conditions, contract)
     ):
         return False
@@ -2614,7 +2627,7 @@ def _compare_ledger_specification(
         )
         return
     names = {
-        file.id: [
+        file.identity: [
             (row, label)
             for row, (label,) in _column_rows(file, (column,))
             if _ordinal(row) is not None
@@ -2624,14 +2637,14 @@ def _compare_ledger_specification(
             (contract, r"^наименованиепродукциипоенс"),
         )
     }
-    if ledger.id == contract.id:
+    if ledger.identity == contract.identity:
         res.add(
             "Характеристики",
             INSUFFICIENT,
             "В одном файле не выделены отдельные таблицы листа и спецификации.",
         )
         return
-    expected, actual = names[ledger.id], names[contract.id]
+    expected, actual = names[ledger.identity], names[contract.identity]
 
     def normalize(label: str) -> str:
         return norm_ws(label).casefold().replace("c", "с").replace("x", "х")

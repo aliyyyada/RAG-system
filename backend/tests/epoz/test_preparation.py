@@ -141,3 +141,43 @@ def test_faint_scan(monkeypatch):
     results = iter(["header", good])
     monkeypatch.setattr(ocr, "_recognize", lambda *_: next(results))
     assert ocr.ocr_image(Image.new("L", (10, 10)), "rus", 300, 30).text == "Договор"
+
+
+@pytest.mark.parametrize("quote,accepted", [("Стальной", True), ("Вымышленный", False)])
+async def test_suggestion(monkeypatch, quote, accepted):
+    from types import SimpleNamespace
+
+    from epoz.checks import llm, positions
+
+    m = pair([" | Стальной ключ | 1 | шт | 10"], [" | Ключ из стали | 1 | шт | 10"])
+
+    async def answer(*args):
+        return {"id": m["base"][0], "left": "Ключ из стали", "right": quote}, 0, {}
+
+    monkeypatch.setattr(llm, "ask_json", answer)
+    await positions.suggest(SimpleNamespace(epoz_use_llm=True), m)
+    line = m["comparisons"][0]
+    assert ("suggestion" in line) == accepted
+    assert line["base"] is None
+
+
+def test_cannot_mask_contradiction():
+    assert prepare([file(NOTE), file("Основание 6.6.2(41)", 2)], 1)["errors"]
+    assert prepare(
+        [file(NOTE.replace("Пояснительная записка", "Справка"))],
+        1,
+        [{"file": 1, "start": 0, "role": "note"}],
+    )["errors"]
+    assert prepare([file(NOTE.replace("Выбранный поставщик", "Не выбран поставщик"))], 1)["errors"]
+    assert prepare([file(NOTE), file("НМЦ договора: 600 000 руб.", 2)], 1)["errors"]
+
+
+def test_explicit_split():
+    whole = A.replace("1 | штука", "2 | штука")
+    m = pair([whole], [A, A])
+    group = list(m["items"])
+    result = pair([whole], [A, A], sets=[group])
+    assert len(result["comparisons"]) == 1
+    assert "Количество 2 = 2" in result["comparisons"][0]["issue"]
+    with pytest.raises(ValueError):
+        pair([whole], [A, A], sets=[group, group])

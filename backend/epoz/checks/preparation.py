@@ -207,6 +207,20 @@ def describe(f, start, end, edit):
                     quote=quote,
                 )
             )
+    if kind == "competition" and re.search(r"НМЦ\s*\(опред", body, re.I):
+        for m in re.finditer(r"(?im)^итого\s*:\s*((?:\d[\d ]*[,.]\d{2}\s*)+)", body):
+            values = re.findall(r"\d[\d ]*[,.]\d{2}", m[1])
+            if len(values) >= 2 and re.search(r"\|\s*Общая стоимость[^|]*\|\s*% изм", body, re.I):
+                amounts.append(
+                    dict(
+                        kind="nmc",
+                        value=str(Decimal(values[-1].replace(" ", "").replace(",", "."))),
+                        vat="с НДС"
+                        if re.search(r"Общая стоимость[^|]*[сc] НДС", body, re.I)
+                        else "",
+                        quote=m[0],
+                    )
+                )
     if kind == "contract":
         for m in re.finditer(
             r"(?:общая )?сумма договора составляет\s+([\d ]+)\s*\([^)]{1,250}\)\s*руб\w*\s+(\d{1,2}) коп\w*[^.\n]*",
@@ -298,18 +312,17 @@ def logical(files, docs, winner=""):
     return out
 
 
-def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixes=None):
+def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixes=None, sets=None):
     docs = []
     for f in files:
         raw = source(f)
         custom = [e for e in edits or [] if e["file"] == f.id]
         starts = [e["start"] for e in custom] or cuts(raw)
+        ends = starts[1:] + [len(raw)]
         if starts[0] != 0 or sorted(set(starts)) != starts or starts[-1] >= max(len(raw), 1):
             raise ValueError("Некорректные границы документа")
         for i, start in enumerate(starts):
-            docs.append(
-                describe(f, start, (starts + [len(raw)])[i + 1], custom[i] if custom else {})
-            )
+            docs.append(describe(f, start, ends[i], custom[i] if custom else {}))
     suppliers = {}
     chosen = set()
     for d in docs:
@@ -319,14 +332,44 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
                 suppliers[key] = entity["name"]
             if entity["selected"]:
                 chosen.add(key)
+    # Явное наименование без ИНН связываем лишь с одним документированным ИНН.
+    by_name = {}
+    for d in docs:
+        for entity in d["entities"]:
+            if key := org_key(entity["name"]):
+                by_name.setdefault(key, set()).add(entity["inn"])
+    for d in docs:
+        if d["kind"] not in ("note", "competition", "contract"):
+            continue
+        physical = next(f for f in files if f.id == d["file"])
+        body = pkg.clean_text(source(physical)[d["start"] : d["end"]])
+        for match in re.finditer(
+            r"(?im)(?<!не )\b(?:выбранный поставщик|победитель|заключить договор с)\s*[:–-]?\s*",
+            body,
+        ):
+            name = ORG.match(body, match.end())
+            if not name or re.search(
+                r"предлагается|отменен|не выбран",
+                body[max(0, match.start() - 35) : match.start()],
+                re.I,
+            ):
+                continue
+            ids = by_name.get(org_key(name[0]), set())
+            if len(ids) == 1:
+                chosen.update(ids)
+                d["selection_quote"] = body[match.start() : name.end()]
     if winner and winner not in suppliers:
         raise ValueError("Выберите поставщика из документов")
     selected = winner or (next(iter(chosen)) if len(chosen) == 1 else "")
     logical_files = logical(files, docs, selected)
-    notes = "\n".join(f.text for f in logical_files if f.role == "note")
-    evidence = "\n".join(
-        f.text for f in logical_files if f.role in ("note", "conditions", "competition", "contract")
-    )
+    note_files = [
+        f
+        for f in logical_files
+        if f.role == "note"
+        and re.search(r"(?:пояснительная|сопроводительная)\s+записка", f.text, re.I)
+    ]
+    notes = "\n".join(f.text for f in note_files)
+    evidence = "\n".join(f.text for f in files)
     grounds = {re.sub(r"\s", "", s) for s in re.findall(r"6\.6\.\d+\s*\(\s*\d+\s*\)", evidence)}
     sole = bool(re.search(r"единственн\w+\s+поставщик", notes, re.I))
     errors = []
@@ -346,14 +389,33 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
     if basis not in re.sub(r"\s", "", notes) or not sole:
         errors.append("Догрузите записку с основанием и способом закупки.")
     if profile:
-        prices = [a for d in docs for a in d["amounts"] if a["kind"] == profile["amount"]]
+        note_ids = {f.logical_id for f in note_files}
+        prices = [
+            a
+            for d in docs
+            if d["id"] in note_ids
+            for a in d["amounts"]
+            if a["kind"] == profile["amount"]
+        ]
+        if len(note_files) != 1:
+            errors.append("Уточните границы одной действующей пояснительной записки.")
+        if any(
+            Decimal(m[1].replace(" ", "").replace(",", ".")) >= Decimal(profile["limit"])
+            for m in re.finditer(
+                r"НМЦ(?:Д|\s+договора)?\s*[:=]?\s*(\d[\d ]*(?:[,.]\d{1,2})?)\s*(?:руб|₽)",
+                norm_ws(evidence),
+                re.I,
+            )
+        ):
+            errors.append("В документах обнаружена НМЦ за пределами профиля.")
         if len({Decimal(a["value"]) for a in prices}) != 1 or any(
-            not a["vat"] or a["vat"].lower() == "без ндс" for a in prices
+            profile["vat"] == "gross" and (not a["vat"] or a["vat"].lower() == "без ндс")
+            for a in prices
         ):
             errors.append("Нужна однозначная НМЦ договора с указанием учёта НДС в записке.")
         elif not 0 < Decimal(prices[0]["value"]) < Decimal(profile["limit"]):
             errors.append("Профиль действует только для положительной суммы менее 500 000 руб.")
-    if selected not in chosen or len(chosen) != 1:
+    if selected not in chosen or len(chosen) != (profile or PROFILES[BASIS])["suppliers"]:
         errors.append("Нужны непротиворечивые сведения о выборе одного поставщика с ИНН.")
     if any(
         d["ocr"] and not d["reviewed"] and d["kind"] in ("note", "competition", "contract")
@@ -361,8 +423,14 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
     ):
         errors.append("Сверьте распознанные реквизиты с оригиналом и подтвердите чтение.")
     offers = [d for d in docs if d["kind"] == "kp"]
+    amounts = {key: [] for key in ("note", "contract", "nmc", "kp")}
+    for d in docs:
+        for a in d["amounts"]:
+            if a["kind"] != "kp" or (selected and selected == d["inn"]):
+                amounts[a["kind"]].append({**a, "document": d["id"]})
     return dict(
-        matrix=positions.matrix(logical_files, links, fixes),
+        amounts=amounts,
+        matrix=positions.matrix(logical_files, links, fixes, sets),
         version=version,
         docs=docs,
         basis=basis,
@@ -375,3 +443,25 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
         offers=len(offers),
         vendors=len({d["inn"] for d in offers if d["inn"]}),
     )
+
+
+def refresh(files, version, old):
+    # После дозагрузки договора базовым может стать другой документ.
+    previous = old.get("matrix", {})
+    edits = [{**d, "role": d["confirmed"]} for d in old.get("docs", [])]
+    args = (files, version, edits, old.get("basis", BASIS))
+    try:
+        return prepare(
+            *args,
+            links=previous.get("links"),
+            sets=previous.get("sets"),
+            fixes=previous.get("fixes"),
+        )
+    except ValueError:
+        if not (previous.get("links") or previous.get("sets")):
+            raise
+        draft = prepare(*args, fixes=previous.get("fixes"))
+        draft["errors"].append(
+            "Базовый документ изменился. Проверьте связи заново и сохраните пакет."
+        )
+        return draft

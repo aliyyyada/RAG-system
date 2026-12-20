@@ -12,6 +12,11 @@ const m = computed(() => state.value.matrix)
 const busy = ref(false)
 const error = ref('')
 const confirmed = ref(false)
+const group = ref<string[]>([])
+function addGroup() {
+  m.value.sets.push([...group.value])
+  group.value = []
+}
 const preview = ref<CheckQuote>()
 const current = computed(() => props.run.files.find(f => f.id === preview.value?.file_id))
 const raw = ref('')
@@ -52,11 +57,12 @@ function boundary(remove: boolean) {
     docs[i-1]!.reviewed = false
     docs.splice(i,1)
   } else if (!remove && cursor.value > d.start) {
-    docs.splice(i+1, 0, { ...d, id:'new-'+cursor.value, role:'other', start:cursor.value, inn:'', reviewed:false })
+    docs.splice(i+1, 0, { ...d, id:'new-'+cursor.value, role:'other',confirmed:null, start:cursor.value, inn:'', reviewed:false })
     d.end = cursor.value
     d.inn = ''
     d.reviewed = false
   } else return
+  m.value.sets = []
   m.value.links = {}
   m.value.fixes = {}
   void send('save')
@@ -69,9 +75,9 @@ async function send(action: string, upload?: File, remove?: number) {
   const form = new FormData()
   form.append('change', JSON.stringify({
     action, selected, version, basis, remove,
-    docs: docs.map(({file,start,role,inn,reviewed}) => ({file,start,role:role==='other'?null:role,inn,reviewed})),
+    docs: docs.map(({file,start,role,inn,reviewed}) => ({file,start,role:role==='other' && !state.value.docs.find(d=>d.file===file && d.start===start)?.confirmed ? null : role,inn,reviewed})),
     links: Object.fromEntries(Object.entries(m.value.links).filter(([,v]) => v)),
-    fixes: m.value.fixes,
+    fixes: m.value.fixes, sets: m.value.sets,
   }))
   if (upload) form.append('upload', upload)
   try {
@@ -111,11 +117,12 @@ async function send(action: string, upload?: File, remove?: number) {
         <button class="btn btn-secondary btn-sm" @click="checkApi.download(run.id,f.id,f.name)">Скачать оригинал</button>
         <button v-if="editable && f.removable" class="btn btn-secondary btn-sm" :disabled="busy" @click="send('delete',undefined,f.id)">Удалить</button>
       </div>
+      <p class="warning" v-for="warning in f.warnings" :key="warning">{{ warning }}</p>
       <div class="doc" v-for="d in state.docs.filter(x => x.file===f.id)" :key="d.id">
         <div>
           <button class="btn btn-secondary btn-sm" @click="open(f.id,d.page,d.evidence)">Стр. {{ d.page }}–{{ d.last }} · {{ d.start }}–{{ d.end }}</button>
           <p class="small muted">Автоматически — {{ d.auto ? state.roles[d.auto] : 'роль не определена' }}</p>
-          <select class="select" aria-label="Роль фрагмента" v-model="d.role" :disabled="!editable" @change="d.inn=''; d.reviewed=false">
+          <select class="select" aria-label="Роль фрагмента" v-model="d.role" :disabled="!editable" @change="d.confirmed=d.role; d.inn=''; d.reviewed=false">
             <option v-for="(name,key) in state.roles" :key="key" :value="key">{{ name }}</option>
           </select>
         </div>
@@ -147,6 +154,15 @@ async function send(action: string, upload?: File, remove?: number) {
     <details class="matrix">
       <summary>Матрица сопоставления · исходных позиций {{ m.base.length }}</summary>
       <p v-if="!m.base.length">Строки номенклатуры не извлечены. Проверьте таблицы оригиналов.</p>
+      <details v-if="editable && m.base.length">
+        <summary>Объединение и разделение позиций</summary>
+        <p>Выберите одну позицию с одной стороны и несколько с другой. Нажмите «Сохранить и пересчитать» для проверки итогов.</p>
+        <div v-for="row in m.items" :key="row.id">
+          <label><input type="checkbox" v-model="group" :value="row.id"> {{ m.base.includes(row.id) ? 'База' : row.source.file }} · {{ label(row.id) }}</label>
+        </div>
+        <button class="btn btn-secondary btn-sm" :disabled="group.length<3" @click="addGroup">Подтвердить группу</button>
+        <p v-for="(ids,i) in m.sets" :key="i">{{ ids.join(' + ') }} <button class="btn btn-secondary btn-sm" @click="m.sets.splice(i,1)">Разъединить</button></p>
+      </details>
       <table class="tbl"><thead><tr><th>Базовая позиция</th><th>Документ и строка</th><th>Расхождения</th></tr></thead>
         <tbody><tr v-for="(line,index) in m.comparisons" :key="index">
           <td><select v-if="editable && line.item" class="select" aria-label="Связать позицию" v-model="m.links[line.item]">
@@ -154,7 +170,10 @@ async function send(action: string, upload?: File, remove?: number) {
             <option v-for="id in m.base" :key="id" :value="id">{{ label(id) }}</option>
           </select><span v-else>{{ line.base ? label(line.base) : '—' }}</span><small v-if="line.manual"> Подтверждено вручную</small></td>
           <td>{{ line.item ? label(line.item) : line.doc }}</td>
-          <td>{{ line.issue }}<p v-for="(values,k) in line.diff" :key="k">{{ m.labels[k] }} · {{ values.join(' → ') }}</p></td>
+          <td>{{ line.issue }}
+            <p v-if="line.group">{{ line.group.map(label).join(' + ') }}</p>
+            <p v-if="line.suggestion">Подсказка Qwen — {{ label(line.suggestion.id) }} · «{{ line.suggestion.left }}» / «{{ line.suggestion.right }}»</p>
+            <p v-for="(values,k) in line.diff" :key="k">{{ m.labels[k] }} · {{ values.join(' → ') }}</p></td>
         </tr></tbody>
       </table>
       <details v-for="row in m.items" :key="row.id">
