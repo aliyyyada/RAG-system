@@ -22,7 +22,7 @@ from app.config import Settings
 from app.worker import queue
 from app.worker.queue import ClaimedJob
 from epoz import loader
-from epoz.checks import classification, external_documents, pkg, service
+from epoz.checks import classification, external_documents, pkg, preparation, service
 from epoz.checks.customer_data import PREFIX, criterion_number
 from epoz.checks.customer_rules import evaluate
 from epoz.checks.extract import extract_file
@@ -67,15 +67,24 @@ async def handle_check_run(
 ) -> None:
     run_id = int(job.payload["run_id"])
     async with sm() as guard, guard.begin():
-        package = await guard.scalar(select(CheckRun.package_id).where(CheckRun.id == run_id))
-        if package is not None:
+        initial = await guard.get(CheckRun, run_id)
+        if not initial:
+            return
+        package = initial.package_id
+        if package is not None or initial.params.get("workflow"):
             # Блокировка освобождается PostgreSQL и при аварийном завершении worker.
             await guard.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:k,0))"),
                 {"k": f"epoz:{run_id}"},
             )
             try:
-                await _external(job, settings, sm, run_id, package)
+                await guard.refresh(initial)
+                if initial.status not in ("queued", "running"):
+                    return
+                if package is None:
+                    await _process(job, settings, sm, run_id, False)
+                else:
+                    await _external(job, settings, sm, run_id, package)
             except Exception as exc:
                 message = (
                     str(exc)
@@ -132,25 +141,54 @@ async def _classify(
     for i, fd in enumerate(files):
         async with sm() as s, s.begin():
             cf = await s.get(CheckFile, fd.id)
-            meta = dict(cf.external_meta)
+            meta = dict(cf.external_meta or {})
             if fd.parse_status == "done" and not fd.ok:
                 fd.parse_status = cf.parse_status = "error"
                 fd.parse_error = cf.parse_error = "Нет текста после распознавания"
             if "classification" in meta:
                 decision = classification.Decision.model_validate(meta["classification"])
             else:
-                decision = await classification.classify(settings, fd)
+                role = detect_role(fd.text) if fd.ok else None
+                if role or not settings.epoz_use_llm:
+                    decision = classification.Decision(
+                        role=role,
+                        confidence=0.85 if role else 0,
+                        reason="Признаки формы и заголовка" if role else "Роль не определена",
+                        evidence=[fd.text[:200]] if role else [],
+                    )
+                else:
+                    decision = await classification.classify(settings, fd)
+                    if decision.confidence < 0.75:
+                        decision.role = None
                 meta["classification"] = decision.model_dump()
                 cf.external_meta = meta
             fd.role = cf.role = decision.role or "other"
             fd.role_detected = cf.role_detected = decision.role
             fd.role_unresolved = decision.role is None
-            records.append((meta["external_id"], decision))
+            records.append((meta.get("external_id", fd.id), decision))
         await _progress(sm, run_id, job.id, done=i + 1)
-    if not any(f.ok for f in files):
+    if not files:
         raise external_documents.PackageError("Не удалось прочитать ни одного документа")
     async with sm() as s, s.begin():
         run = await s.get(CheckRun, run_id)
+        if not run:
+            return
+        if run.params.get("workflow"):
+            old = run.params.get("draft", {})
+            draft = preparation.prepare(
+                files, run.params["version"], old.get("docs"), old.get("basis", preparation.BASIS)
+            )
+            run.params = {
+                **run.params,
+                "draft": draft,
+                "winner_name": None,
+                "procurement_type": None,
+                "procurement_basis": None,
+            }
+            run.status = "preparing"
+            run.progress = {"stage": "preparing"}
+            run.last_activity_at = datetime.now(UTC)
+            return
         run.params = classification.resolve(run.params, records)
         for fd, (external_id, decision) in zip(files, records, strict=True):
             fd.is_winner = decision.role == "kp" and external_id == run.params["winner"]
@@ -178,9 +216,10 @@ async def _process(
 ) -> None:
     async with sm() as s, s.begin():
         run = await s.get(CheckRun, run_id)
-        if run is None or run.status in ("cancelled", "done"):
+        if run is None or run.status not in ("queued", "running"):
             return
         run.status = "running"
+        workflow = run.params.get("workflow")
         run.started_at = datetime.now(UTC)
         file_ids = list(
             await s.scalars(
@@ -208,7 +247,7 @@ async def _process(
             cf = await s.get(CheckFile, fid)
             if run is None or cf is None:
                 return
-            if not external or cf.parse_status == "queued":
+            if (not external and not workflow) or cf.parse_status == "queued":
                 await pkg.ingest_file(s, settings, run, cf)
                 if external and cf.parse_status == "error":
                     cf.parse_error = "Ошибка чтения документа или OCR"
@@ -231,7 +270,7 @@ async def _process(
         existing = set(
             await s.scalars(select(CheckResult.criterion_id).where(CheckResult.run_id == run_id))
         )
-        if not external:
+        if not external and not workflow:
             for fd in files:
                 fd.role_detected = detect_role(fd.text) if fd.ok else None
                 fd.extracted = extract_file(fd)
@@ -240,7 +279,13 @@ async def _process(
                     .where(CheckFile.id == fd.id)
                     .values(role_detected=fd.role_detected, extracted=fd.extracted)
                 )
-    if external:
+    if workflow and run.params.get("approved") == run.params["version"]:
+        draft = run.params["draft"]
+        files = preparation.logical(files, draft["docs"], draft["selected"])
+    elif workflow:
+        await _classify(sm, settings, job, run_id, files)
+        return
+    elif external:
         await _classify(sm, settings, job, run_id, files)
     stage = "processing" if external else "criteria"
     if not await _progress(sm, run_id, job.id, stage=stage, done=len(existing)):
@@ -248,7 +293,7 @@ async def _process(
 
     # 3. Критерии: каждый в своей транзакции, результат виден сразу
     for i, crit in enumerate(criteria):
-        if external and crit.id in existing:
+        if crit.id in existing:
             continue
         rule = RULES.get(crit.code)
         t0 = time.perf_counter()

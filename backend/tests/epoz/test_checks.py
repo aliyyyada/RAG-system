@@ -219,6 +219,18 @@ async def _run(
     r = await _start(client, headers, files, **kw)
     assert r.status_code == 201, r.text
     run_id = r.json()["id"]
+    # Регрессия для сохранённых до 0015 пакетов без этапа подготовки.
+    # Новые сессии проверяются отдельно в test_prepared_flow и test_flow.
+    async with get_sessionmaker()() as session, session.begin():
+        await session.execute(
+            text("UPDATE check_runs SET params=params-'workflow'-'version' WHERE id=:id"),
+            {"id": run_id},
+        )
+        for i, name in enumerate(files):
+            await session.execute(
+                text("UPDATE check_files SET role=:role WHERE run_id=:id AND ord=:n"),
+                {"role": guess_role(name), "id": run_id, "n": i},
+            )
     await _execute(run_id)
     r = await client.get(f"/api/checks/{run_id}", headers=headers)
     assert r.status_code == 200, r.text
@@ -780,3 +792,45 @@ async def test_goz_checks_19_2_against_pinned_edition(
     assert result["status"] == "ok"
     assert result["epoz"][0]["label"] == "19.2.1"
     assert any(quote in q["text"] and q["file"] == "Договор.docx" for q in result["quotes"])
+
+
+@pytest.mark.db
+async def test_prepared_flow(client, check_env, tmp_path, monkeypatch):
+    import json
+
+    from docx import Document
+
+    from tests.epoz.test_preparation import NOTE
+
+    monkeypatch.setattr(api, "PROFILE", PROFILE)
+    doc = Document()
+    doc.add_paragraph(NOTE)
+    path = tmp_path / "a.docx"
+    doc.save(path)
+    headers = check_env["member"]
+    rid = (await _start(client, headers, {path.name: path}, winner=None)).json()["id"]
+    await _execute(rid)
+    url = f"/api/checks/{rid}"
+    run = (await client.get(url, headers=headers)).json()
+    assert run["status"] == "preparing" and all(not r["status"] for r in run["results"])
+    draft = run["params"]["draft"]
+    assert not draft["errors"]
+    change = dict(
+        action="start",
+        version=1,
+        selected=draft["selected"],
+        docs=[dict(file=run["files"][0]["id"], start=0, role="note")],
+    )
+    for h, extra, expected in [
+        (check_env["outsider"], {}, 404),
+        (headers, {"amount": 1}, 422),
+        (headers, {"basis": "other"}, 422),
+        (headers, {}, 200),
+        (headers, {}, 409),
+    ]:
+        result = await client.post(
+            url + "/prepare", data={"change": json.dumps({**change, **extra})}, headers=h
+        )
+        assert result.status_code == expected, result.text
+    await _execute(rid)
+    assert (await client.get(url, headers=headers)).json()["status"] == "done"

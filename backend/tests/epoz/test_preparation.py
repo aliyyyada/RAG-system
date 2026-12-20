@@ -1,6 +1,7 @@
 import pytest
+
 from epoz.checks.pkg import FileData
-from epoz.checks.preparation import prepare, org_key
+from epoz.checks.preparation import org_key, prepare
 
 
 def file(text, i=1):

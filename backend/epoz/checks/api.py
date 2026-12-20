@@ -19,12 +19,14 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 import pdfplumber
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, Response
 from PIL import Image, ImageDraw, ImageFont
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field, Json
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.access.filters import visible
@@ -36,7 +38,7 @@ from app.auth.service import write_audit
 from app.ingest.files import EXTENSIONS, detect_type
 from app.models import Document, DocumentFile
 from epoz import loader
-from epoz.checks import integration, runner, service
+from epoz.checks import integration, pkg, preparation, runner, service
 from epoz.checks.customer_data import PROFILE, criterion_number
 from epoz.checks.export import build_report
 from epoz.checks.roles import ROLES, guess_role
@@ -155,6 +157,23 @@ async def start_check(
             "Победителем можно отметить только файл с ролью «Коммерческое предложение»",
         )
 
+    from sqlalchemy import text
+
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:k,0))"), {"k": f"manual:{user.id}"}
+    )
+    key = request.headers.get("Idempotency-Key")
+    request_id = integration.digest(key) if key else None
+    if request_id:
+        previous = await session.scalar(
+            select(CheckRun).where(
+                CheckRun.user_id == user.id,
+                CheckRun.session_id == principal.session_id,
+                CheckRun.params["request_id"].astext == request_id,
+            )
+        )
+        if previous:
+            return await service.serialize_run(session, previous)
     # Одна текущая проверка: прежние данные пользователя удаляются.
     await service.delete_user_runs(session, settings, user.id)
     run = CheckRun(
@@ -164,6 +183,9 @@ async def start_check(
         params={
             "customer_group": await service.customer_group(session),
             "profile": PROFILE,
+            "request_id": request_id,
+            "workflow": 1 if PROFILE else None,
+            "version": 1,
             "procurement_type": procurement_type,
             "procurement_basis": procurement_basis.strip() or None,
             "winner_name": winner_name.strip() or None,
@@ -175,6 +197,7 @@ async def start_check(
     folder = service.run_dir(settings, run.id)
     folder.mkdir(parents=True, exist_ok=True)
     limit = settings.check_max_file_mb * 1024 * 1024
+    seen = set()
     try:
         for i, (f, role) in enumerate(zip(files, roles, strict=True)):
             name = (f.filename or f"file{i}").replace("/", "_").replace("\\", "_")[:500]
@@ -192,6 +215,12 @@ async def start_check(
                     out.write(chunk)
             if size == 0:
                 raise _err(422, "empty", f"Файл «{name}» пустой")
+            import hashlib
+
+            digest = hashlib.sha256(await asyncio.to_thread(tmp.read_bytes)).digest()
+            if digest in seen:
+                raise _err(409, "duplicate", "Повтор файла в пакете")
+            seen.add(digest)
             kind = detect_type(tmp)
             if kind is None:
                 raise _err(
@@ -208,8 +237,8 @@ async def start_check(
                     name=name,
                     path=str(path),
                     size=size,
-                    role=role,
-                    is_winner=(i == winner),
+                    role="other" if PROFILE else role,
+                    is_winner=(i == winner and not PROFILE),
                 )
             )
     except BaseException:
@@ -491,3 +520,154 @@ async def clear_run(
     run = await _own_run(session, principal, run_id)
     await service.delete_run(session, settings, run.id)
     await session.commit()
+
+
+class Segment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file: int
+    start: int = Field(ge=0)
+    role: str | None = None
+    inn: str = ""
+    reviewed: bool = False
+
+
+class Change(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["save", "start", "delete", "upload"]
+    version: int
+    docs: list[Segment] | None = None
+    basis: Literal["6.6.2(39)", "other"] = "6.6.2(39)"
+    selected: str = Field("", max_length=12)
+    remove: int | None = None
+
+
+@router.post("/{run_id}/prepare")
+async def manual_prepare(
+    run_id: int,
+    principal: CheckUser,
+    session: SessionDep,
+    settings: SettingsDep,
+    change: Annotated[Json[Change], Form()],
+    upload: UploadFile | None = None,
+):
+    run = await _own_run(session, principal, run_id)
+    if (
+        run.session_id != principal.session_id
+        or not (await _epoz_state(session, principal, settings))[0]
+    ):
+        raise _err(403, "access", "Нет доступа к проверке")
+    return await _change(run, session, settings, change, upload)
+
+
+@integration.router.post("/runs/{run_id}/prepare")
+async def external_prepare(
+    run: integration.RunDep,
+    session: SessionDep,
+    settings: SettingsDep,
+    change: Annotated[Json[Change], Form()],
+    upload: UploadFile | None = None,
+):
+    return await _change(run, session, settings, change, upload)
+
+
+async def _change(run, session, settings, change, upload):
+    await session.refresh(run, with_for_update=True)
+    params = run.params
+    if run.status != "preparing" or params.get("version") != change.version:
+        raise _err(409, "stale", "Версия пакета изменилась. Обновите страницу.")
+    draft = params["draft"]
+    version = change.version + 1
+    rows = list(await session.scalars(select(CheckFile).where(CheckFile.run_id == run.id)))
+    pending = None
+    if change.action == "upload":
+        if not upload or len(rows) >= settings.check_max_files:
+            raise _err(422, "limit", "Проверьте количество файлов")
+        limit = settings.check_max_file_mb * 1024**2
+        data = await upload.read(limit + 1)
+        if (
+            not data
+            or len(data) > limit
+            or sum(f.size for f in rows) + len(data) > settings.epoz_integration_max_mb * 1024**2
+        ):
+            raise _err(413, "limit", "Проверьте размер файла или пакета")
+        for f in rows:
+            if (
+                f.size == len(data)
+                and await asyncio.to_thread(Path(f.path).is_file)
+                and await asyncio.to_thread(Path(f.path).read_bytes) == data
+            ):
+                raise _err(409, "duplicate", "Файл уже есть в пакете")
+        folder = service.run_dir(settings, run.id)
+        path = folder / (uuid4().hex + ".part")
+        try:
+            path.write_bytes(data)
+            kind = detect_type(path)
+            if not kind:
+                raise _err(422, "type", "Формат файла не поддерживается")
+            path = path.rename(path.with_suffix("." + EXTENSIONS[kind]))
+            session.add(
+                CheckFile(
+                    run_id=run.id,
+                    ord=max((f.ord for f in rows), default=-1) + 1,
+                    name=re.split(r"[/\\]", upload.filename or "file")[-1][:470],
+                    path=str(path),
+                    size=len(data),
+                    role="other",
+                    external_meta={"format": kind, "manual": True},
+                )
+            )
+            run.params = {**params, "version": version}
+            run.status = "queued"
+            run.progress = {"stage": "queued"}
+            await runner.enqueue_run(session, run.id)
+            await session.commit()
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return {"version": version}
+    if change.action == "delete":
+        row = next((f for f in rows if f.id == change.remove), None)
+        if not row or not (row.external_meta or {}).get("manual"):
+            raise _err(403, "immutable", "Удалять можно только собственные дополнительные файлы")
+        pending = Path(row.path)
+        if row.document_id:
+            await session.execute(
+                delete(Document).where(
+                    Document.id == row.document_id, Document.check_run_id == run.id
+                )
+            )
+        await session.delete(row)
+        await session.flush()
+        edits = [d for d in draft["docs"] if d["file"] != row.id]
+    else:
+        if (
+            not change.docs
+            or {d.file for d in change.docs} != {r.id for r in rows}
+            or any(d.role and d.role not in preparation.LABELS for d in change.docs)
+        ):
+            raise _err(422, "segments", "Укажите фрагменты всех файлов и роли из справочника")
+        edits = [d.model_dump() for d in change.docs]
+    files = await pkg.load_files(session, run)
+    try:
+        draft = preparation.prepare(files, version, edits, change.basis, change.selected)
+    except ValueError as exc:
+        raise _err(422, "segments", str(exc)) from None
+    run.params = {**params, "version": version, "draft": draft}
+    if change.action == "start":
+        if draft["errors"] or not change.selected:
+            raise _err(422, "scope", " ".join(draft["errors"]) or "Подтвердите поставщика")
+        run.params = {
+            **run.params,
+            "approved": version,
+            "winner_name": draft["suppliers"][change.selected] or change.selected,
+            "procurement_type": "sole_supplier",
+            "procurement_basis": draft["basis"],
+        }
+        run.status = "queued"
+        run.progress = {"stage": "queued"}
+        await runner.enqueue_run(session, run.id)
+    await service.touch(session, run.id)
+    await session.commit()
+    if pending:
+        pending.unlink(missing_ok=True)
+    return {"version": version}

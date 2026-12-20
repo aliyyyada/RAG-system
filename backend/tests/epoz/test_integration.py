@@ -219,7 +219,7 @@ async def test_flow(client, epoz_env, tmp_path, monkeypatch, caplog):
     await _execute(rid)
     await _execute(rid)
     async with sm() as s:
-        assert counts > 0 and counts == await s.scalar(
+        assert counts == 0 and counts == await s.scalar(
             text("SELECT count(*) FROM check_results WHERE run_id=:rid"), {"rid": rid}
         )
         assert (
@@ -229,7 +229,7 @@ async def test_flow(client, epoz_env, tmp_path, monkeypatch, caplog):
             == 2
         )
     result = (await client.get(path)).json()
-    assert result["stage"] == "completed" and result["incomplete"] and len(result["files"]) == 3
+    assert result["stage"] == "preparing" and result["incomplete"] and len(result["files"]) == 3
     assert result["files"][0]["role"] == "tz"
     pdf = result["files"][2]
     assert pdf["format"] == "pdf" and pdf["role_detected"] is None
@@ -238,6 +238,55 @@ async def test_flow(client, epoz_env, tmp_path, monkeypatch, caplog):
     fid = result["files"][0]["id"]
     assert (await client.get(f"{path}/files/{fid}")).content == data
     assert "Техническое" in (await client.get(f"{path}/files/{fid}/text")).json()["text"]
+    import json
+
+    from docx import Document
+
+    from tests.epoz.test_preparation import NOTE
+
+    async def change(action, version=1, upload=None, **kw):
+        return await client.post(
+            path + "/prepare",
+            data={"change": json.dumps(dict(action=action, version=version, **kw))},
+            files={"upload": ("extra.docx", upload)} if upload else None,
+        )
+
+    assert (await change("delete", remove=fid)).status_code == 403
+    assert (await change("upload", upload=data)).status_code == 409
+    doc = Document()
+    doc.add_paragraph(NOTE)
+    doc.save(tmp_path / "extra.docx")
+    extra = (tmp_path / "extra.docx").read_bytes()
+    response = await change("upload", upload=extra)
+    assert response.status_code == 200, response.text
+    await _execute(rid)
+    updated = (await client.get(path)).json()
+    assert updated["status"] == "preparing"
+    assert (await change("delete", 2, remove=updated["files"][-1]["id"])).status_code == 200
+    assert (await change("upload", 3, upload=extra)).status_code == 200
+    await _execute(rid)
+    updated = (await client.get(path)).json()
+    draft = updated["params"]["draft"]
+    assert not draft["errors"], draft
+    docs = [dict(file=d["file"], start=d["start"], role=d["role"]) for d in draft["docs"]]
+    docs[0]["role"] = "conditions"
+    assert (await change("save", 4, docs=docs)).status_code == 200
+    assert (await client.get(path)).json()["params"]["draft"]["docs"][0][
+        "confirmed"
+    ] == "conditions"
+    starts = await asyncio.gather(
+        *(change("start", 5, selected=draft["selected"], docs=docs) for _ in range(2))
+    )
+    assert sorted(r.status_code for r in starts) == [200, 409]
+    await _execute(rid)
+    await _execute(rid)
+    finished = (await client.get(path)).json()
+    assert finished["status"] == "done" and len(finished["results"]) == 41
+    async with sm() as s:
+        assert (
+            await s.scalar(text("select count(*) from check_results where run_id=:id"), {"id": rid})
+            == 41
+        )
     assert (await client.get(f"{path}/report.xlsx")).content.startswith(b"PK")
     assert (await client.get(f"{PREFIX}/runs/{other}/files/{fid}")).status_code == 404
     assert (await client.get(f"/api/checks/{rid}", headers=epoz_env["member"])).status_code in (

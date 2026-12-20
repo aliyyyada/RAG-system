@@ -232,7 +232,7 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
         "params": {
             k: v
             for k, v in (run.params or {}).items()
-            if k not in ("signature", "external_user_id")
+            if k not in ("signature", "external_user_id", "request_id")
         },
         "epoz": {
             "edition_id": run.epoz_edition_id,
@@ -242,6 +242,10 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
             {
                 "id": f.id,
                 "name": f.name,
+                "removable": bool((f.external_meta or {}).get("manual")),
+                "origin": "arm"
+                if (f.external_meta or {}).get("external_id") is not None
+                else "manual",
                 "role": f.role,
                 "role_label": "Роль не определена"
                 if run.package_id and not f.role_detected
@@ -276,7 +280,7 @@ async def recover_external(session: AsyncSession, settings: Settings) -> None:
     await session.execute(
         text("""
         UPDATE jobs j SET status='queued',locked_at=NULL,locked_by=NULL
-        FROM check_runs r WHERE j.dedupe_key='check:' || r.id AND r.package_id IS NOT NULL
+        FROM check_runs r WHERE j.dedupe_key='check:' || r.id AND (r.package_id IS NOT NULL OR r.params ? 'workflow')
         AND j.status='running' AND j.locked_at < now()-make_interval(secs=>:ttl)
         AND pg_try_advisory_xact_lock(hashtextextended('epoz:' || r.id,0))
     """),

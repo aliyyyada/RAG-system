@@ -77,6 +77,8 @@ class Launch(BaseModel):
     procurement_type: Literal["sole_supplier", "competitive"] | None = None
     procurement_basis: str | None = Field(None, max_length=1000)
     winner_name: str | None = Field(None, max_length=300)
+    supplier_inn: str | None = Field(None, pattern=r"^(?:[0-9]{10}|[0-9]{12})$")
+    amount_hint: str | None = Field(None, pattern=r"^[0-9]{1,14}([.,][0-9]{1,2})?$")
     winner: int | None = Field(None, strict=True, gt=0)
 
 
@@ -125,6 +127,8 @@ async def launch(
             params={
                 **body.model_dump(exclude={"package_id"}),
                 "profile": PROFILE,
+                "workflow": 1,
+                "version": 1,
                 "customer_group": await service.customer_group(session),
                 "signature": signature,
             },
