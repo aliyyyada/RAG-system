@@ -1,0 +1,65 @@
+# Only for PostgreSQL and Ollama managed OUTSIDE this Compose project.
+# Run with --project-directory pointing to the existing .env and certs.
+name: rag-epoz
+x-backend: &backend
+  image: rag/backend:__EPOZ_VERSION__
+  pull_policy: never
+  restart: unless-stopped
+  env_file: .env
+  environment: &env
+    DATABASE_URL: ${EPOZ_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@epoz-postgres:5432/${POSTGRES_DB}}
+    OLLAMA_URL: http://epoz-ollama:11434
+    MALLOC_ARENA_MAX: "2"
+  networks: [services]
+  volumes:
+    - documents:/data/documents
+    - reranker_model:/models/reranker:ro
+    - ./certs:/srv/certs:ro
+  mem_limit: 4g
+
+services:
+  app:
+    <<: *backend
+    networks: [default, services]
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.worker.main"]
+    healthcheck:
+      disable: true
+    environment:
+      <<: *env
+      EPOZ_INTEGRATION_TOKEN: ""
+  migrate:
+    <<: *backend
+    profiles: [maintenance]
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: *env
+      EPOZ_INTEGRATION_TOKEN: ""
+      EPOZ_MSSQL_CONNECTION_STRING: ""
+      EPOZ_ENS_MSSQL_CONNECTION_STRING: ""
+  proxy:
+    image: rag/proxy:__EPOZ_VERSION__
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      PLAIN_HTTP: ${PLAIN_HTTP:-false}
+    volumes:
+      - ./certs:/etc/nginx/certs:ro
+    depends_on: [app]
+
+networks:
+  services:
+    external: true
+    name: ${EPOZ_SERVICES_NETWORK:-rag-epoz-services}
+volumes:
+  documents:
+    external: true
+    name: ${EPOZ_DOCUMENTS_VOLUME:-rag_documents}
+  reranker_model:
+    external: true
+    name: ${EPOZ_RERANKER_VOLUME:-rag_reranker_model}

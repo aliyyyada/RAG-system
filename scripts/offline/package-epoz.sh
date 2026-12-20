@@ -25,6 +25,10 @@ services:
     image: rag/proxy:$APP_VERSION
     pull_policy: never
 YAML
+sed "s/__EPOZ_VERSION__/$APP_VERSION/g" scripts/offline/compose.epoz-existing.yml > update/compose.epoz-existing.yml
+cp scripts/offline/check-epoz-existing.py docs/epoz-existing.md update/
+docker compose --project-directory . -p rag-epoz -f update/compose.epoz-existing.yml --profile maintenance config --format json |
+  python3 scripts/offline/verify-epoz-existing.py "$APP_VERSION"
 git archive HEAD backend/app backend/epoz backend/fakes backend/migrations backend/alembic.ini backend/pyproject.toml backend/requirements.txt backend/requirements-nodeps.txt | tar -xf - -C epoz-test-update
 cp scripts/offline/compose.epoz-test.yml epoz-test-update/
 mkdir -p epoz-test-update/frontend/dist
