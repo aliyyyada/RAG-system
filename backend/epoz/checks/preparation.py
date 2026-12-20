@@ -1,0 +1,287 @@
+"""Детерминированная проекция пакета. Границы — смещения Unicode в исходном тексте."""
+
+import re
+from dataclasses import replace
+from decimal import Decimal
+
+from epoz.checks import pkg
+from epoz.checks.extract import extract_file
+from epoz.checks.roles import ROLES, detect_role
+from epoz.checks.textutil import INN_RE, md_tables, norm_ws
+
+BASIS = "6.6.2(39)"
+PROFILES = {BASIS: dict(limit="500000", amount="note", vat="gross", suppliers=1)}
+LABELS = {**ROLES, "invoice": "Счёт", "letter": "Договорное письмо", "draft": "Проект договора"}
+ALIASES = {"invoice": "kp", "letter": "contract", "draft": "contract"}
+PAGE = re.compile(r"(?m)^---\s*стр\.\s*(\d+)\s*---")
+HEAD = re.compile(
+    r"(?im)^[ \t#]*(коммерческое предложение|ценовое предложение|КП(?=\s*№)|сч[её]т(?: на оплату)?(?=\s*№)|пояснительная записка|основные условия закупки|техническое задание|конкурентный лист|расч[её]т НМЦ|проект договора|договорное письмо|выписка из ЕГРЮЛ|запрос КП)\b[^\n]*"
+)
+ORG = re.compile(
+    r'(?:\b(?:ООО|АО|ПАО|ЗАО|ОАО|ИП|общество с ограниченной ответственностью|акционерное общество)\s*)(?:[«"“][^»"”\n]+[»"”]|[\w .-]{2,90})(?=[\s,;|(]|$)',
+    re.I,
+)
+CHOICE = re.compile(
+    r"выбран(?:ный)? поставщик|победител\w*|заключени[яеи] договора.{0,220}? с |заключить договор с |как с единственным поставщиком|^поставщик\s*:",
+    re.I | re.M,
+)
+MONEY = {
+    "note": r"НМЦ(?:Д|\s+договора)?",
+    "nmc": r"(?:итого|результат расч[её]та|НМЦ)(?:\s+НМЦ)?",
+    "contract": r"(?:общая\s+)?(?:цена|стоимость|сумма) договора",
+    "kp": r"(?:всего к оплате|итого к оплате|всего|итого)",
+}
+
+
+def org_key(name):
+    return re.sub(
+        r"\W+",
+        "",
+        re.sub(
+            r"^(?:общество с ограниченной ответственностью|акционерное общество|[ПЗО]?АО|ООО|ИП)\b",
+            "",
+            name,
+            flags=re.I,
+        )
+        .casefold()
+        .replace("ё", "е"),
+    )
+
+
+def source(f):
+    return f.source_text or f.text
+
+
+def page(raw, offset):
+    return next((int(m[1]) for m in reversed(list(PAGE.finditer(raw, 0, offset + 1)))), 1)
+
+
+def cuts(raw):
+    marks = [0]
+    previous = None
+    for m in HEAD.finditer(raw):
+        header = norm_ws(m[0]).casefold()
+        prefix = pkg.clean_text(raw[marks[-1] : m.start()])
+        if "продолжение" in header:
+            continue
+        if previous is not None or (prefix and (detect_role(prefix) or len(prefix) > 900)):
+            if previous == header and not re.search(r"итого|всего к оплате|подпись", prefix, re.I):
+                end = raw.find("\n---", m.end())
+                old = set(INN_RE.findall(prefix))
+                new = set(INN_RE.findall(raw[m.end() : end if end >= 0 else None]))
+                if not old or not new or old == new:
+                    continue
+            marks.append(m.start())
+        previous = header
+    # Новый блок реквизитов продавца после завершённого счёта без повторения заголовка.
+    for m in re.finditer(r"(?im)^(?:поставщик|продавец|исполнитель)\s*:.*", raw):
+        before = raw[max(k for k in marks if k <= m.start()) : m.start()]
+        if re.search(r"итого|всего к оплате", before, re.I) and set(INN_RE.findall(m[0])) - set(
+            INN_RE.findall(before)
+        ):
+            marks.append(m.start())
+    return sorted(set(marks))
+
+
+def describe(f, start, end, edit):
+    raw = source(f)
+    body = pkg.clean_text(raw[start:end])
+    h = HEAD.search(body)
+    title = h[0].strip("# ") if h else ""
+    role = detect_role(body)
+    if h:
+        role = next(
+            (
+                v
+                for k, v in [
+                    (r"сч[её]т", "invoice"),
+                    ("КП", "kp"),
+                    ("проект", "draft"),
+                    ("договорное", "letter"),
+                    ("запрос", "request"),
+                ]
+                if re.match(k, title, re.I)
+            ),
+            detect_role(title) or role,
+        )
+    auto = role or (f.role_detected if not start else None)
+    label = edit.get("role") or auto or "other"
+    kind = ALIASES.get(label, label)
+    seller = (
+        re.split(r"\b(?:покупатель|заказчик|грузополучатель)\s*:", body, flags=re.I)[0]
+        if kind == "kp"
+        else body
+    )
+    ids = list(dict.fromkeys(INN_RE.findall(seller)))
+    entities = []
+    for match in INN_RE.finditer(seller):
+        prefix = seller[max(0, match.start() - 240) : match.start()]
+        names = list(ORG.finditer(prefix))
+        name = names[-1][0].strip() if names else ""
+        context = seller[max(0, match.start() - 320) : match.end() + 260]
+        selected = (
+            kind in ("note", "competition", "contract")
+            and bool(CHOICE.search(context))
+            and not re.search(r"не выбран|не определ|отменен", context, re.I)
+            and len(set(INN_RE.findall(context))) == 1
+        )
+        entities.append(dict(inn=match[1], name=name, selected=selected, quote=context))
+    inn = edit.get("inn") or (ids[0] if len(ids) == 1 else "")
+    if inn and inn not in ids:
+        raise ValueError("ИНН отсутствует в данном фрагменте")
+
+    def field(pattern):
+        m = re.search(pattern, body[:1200], re.I)
+        return m[1] if m else ""
+
+    amounts = []
+    if kind in MONEY:
+        for m in re.finditer(
+            r"\b"
+            + MONEY[kind]
+            + r"(?:\s+составляет)?[\s:|=–-]+(\d(?:[\d \u00a0]*\d)?(?:[,.]\d{1,2})?)\s*(?:руб|₽|р\.)",
+            body,
+            re.I,
+        ):
+            quote = body[m.start() : m.end() + 65].split("\n")[0]
+            vat = re.search(
+                r"с уч[её]том НДС|включая НДС|в т\.?\s*ч\.? НДС|с НДС|НДС не облагается|без НДС",
+                quote,
+                re.I,
+            )
+            amounts.append(
+                dict(
+                    kind=kind,
+                    value=str(Decimal(re.sub(r"\s", "", m[1]).replace(",", "."))),
+                    vat=vat[0] if vat else "",
+                    quote=quote,
+                )
+            )
+    return dict(
+        id=f"{f.id}:{start}",
+        file=f.id,
+        start=start,
+        end=end,
+        page=page(raw, start + max(0, raw[start:end].find(body[:20]))),
+        last=page(raw, max(start, end - 1)),
+        auto=auto,
+        role=label,
+        confirmed=edit.get("role"),
+        kind=kind,
+        inn=inn,
+        inns=ids,
+        entities=entities,
+        amounts=amounts,
+        number=field(r"№\s*([\w/-]+)"),
+        date=field(r"\b(\d\d\.\d\d\.\d{4})"),
+        evidence=title or body[:180],
+        status=f.parse_status,
+        ocr=f.scanned,
+        reviewed=bool(edit.get("reviewed")),
+    )
+
+
+def logical(files, docs, winner=""):
+    by_id = {f.id: f for f in files}
+    out = []
+    for d in docs:
+        f = by_id[d["file"]]
+        raw = source(f)[d["start"] : d["end"]]
+        body = pkg.clean_text(raw)
+        chunks = []
+        current = d["page"]
+        for i, part in enumerate(PAGE.split(raw)):
+            if i % 2:
+                current = int(part)
+            elif part.strip():
+                chunks.append(pkg.ChunkRef(f.id, i, pkg.clean_text(part), current))
+        fd = replace(
+            f,
+            text=body,
+            source_text=raw,
+            chunks=chunks,
+            tables=md_tables(body),
+            role=d["kind"],
+            role_detected=d["auto"],
+            role_unresolved=not (d["auto"] or d["confirmed"]),
+            is_winner=bool(winner and d["inn"] == winner and d["kind"] == "kp"),
+            logical_id=d["id"],
+            supplier_inn=d["inn"],
+        )
+        fd.extracted = extract_file(fd)
+        out.append(fd)
+    return out
+
+
+def prepare(files, version, edits=None, basis=BASIS, winner=""):
+    docs = []
+    for f in files:
+        raw = source(f)
+        custom = [e for e in edits or [] if e["file"] == f.id]
+        starts = [e["start"] for e in custom] or cuts(raw)
+        if starts[0] != 0 or sorted(set(starts)) != starts or starts[-1] >= max(len(raw), 1):
+            raise ValueError("Некорректные границы документа")
+        for i, start in enumerate(starts):
+            docs.append(
+                describe(f, start, (starts + [len(raw)])[i + 1], custom[i] if custom else {})
+            )
+    suppliers = {}
+    chosen = set()
+    for d in docs:
+        for entity in d["entities"]:
+            key = entity["inn"]
+            if entity["name"] or key not in suppliers:
+                suppliers[key] = entity["name"]
+            if entity["selected"]:
+                chosen.add(key)
+    selected = winner or (next(iter(chosen)) if len(chosen) == 1 else "")
+    logical_files = logical(files, docs, selected)
+    notes = "\n".join(f.text for f in logical_files if f.role == "note")
+    evidence = "\n".join(
+        f.text for f in logical_files if f.role in ("note", "conditions", "competition", "contract")
+    )
+    grounds = {re.sub(r"\s", "", s) for s in re.findall(r"6\.6\.\d+\s*\(\s*\d+\s*\)", evidence)}
+    sole = bool(re.search(r"единственн\w+\s+поставщик", notes, re.I))
+    errors = []
+    profile = PROFILES.get(basis)
+    if (
+        not profile
+        or grounds - {basis}
+        or re.search(
+            r"(?:способ закупки|закупка проводится)\s*[:–-]?\s*(?:конкурс|аукцион|конкурентн|запрос)",
+            evidence,
+            re.I,
+        )
+    ):
+        errors.append("Для этого основания или способа профиль проверки пока не реализован.")
+    if basis not in re.sub(r"\s", "", notes) or not sole:
+        errors.append("Догрузите записку с основанием и способом закупки.")
+    if profile:
+        prices = [a for d in docs for a in d["amounts"] if a["kind"] == profile["amount"]]
+        if len({Decimal(a["value"]) for a in prices}) != 1 or any(
+            not a["vat"] or a["vat"].lower() == "без ндс" for a in prices
+        ):
+            errors.append("Нужна однозначная НМЦ договора с указанием учёта НДС в записке.")
+        elif not 0 < Decimal(prices[0]["value"]) < Decimal(profile["limit"]):
+            errors.append("Профиль действует только для положительной суммы менее 500 000 руб.")
+    if selected not in chosen or len(chosen) != 1:
+        errors.append("Нужны непротиворечивые сведения о выборе одного поставщика с ИНН.")
+    if any(
+        d["ocr"] and not d["reviewed"] and d["kind"] in ("note", "competition", "contract")
+        for d in docs
+    ):
+        errors.append("Сверьте распознанные реквизиты с оригиналом и подтвердите чтение.")
+    offers = [d for d in docs if d["kind"] == "kp"]
+    return dict(
+        version=version,
+        docs=docs,
+        basis=basis,
+        grounds=sorted(grounds),
+        sole=sole,
+        selected=selected,
+        suppliers=suppliers,
+        errors=errors,
+        roles=LABELS,
+        offers=len(offers),
+        vendors=len({d["inn"] for d in offers if d["inn"]}),
+    )

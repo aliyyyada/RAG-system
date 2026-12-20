@@ -71,6 +71,8 @@ class FileData:
     source_text: str = ""
     # У АРМ "other" также служит совместимым значением до подтверждения роли.
     role_unresolved: bool = False
+    logical_id: str = ""
+    supplier_inn: str = ""
 
     @property
     def ok(self) -> bool:
