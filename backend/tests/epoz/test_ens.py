@@ -88,7 +88,8 @@ async def test_unavailable(db, error):
     res = Res()
     for code in ("0012", "1234"):
         await ens.compare(db, res, document(1, "Ключ"), ens.Position(code=code), ["Ключ"], 1)
-    assert res.finish("ok").status == "manual" and "private" not in str(res)
+    assert res.finish("ok").status == "insufficient" and "private" not in str(res)
+    assert len(res.items) == 1 and len(res.values["ens"]) == 2
     db.connect.assert_called_once()
 
 

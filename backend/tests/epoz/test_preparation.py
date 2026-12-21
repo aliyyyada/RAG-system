@@ -191,6 +191,7 @@ def test_unreviewed_attachment_cannot_prove_absence():
 
     attachment = file(KP, 2)
     attachment.ocr_pages = 1
+    attachment.warnings = ["стр. 1: скан низкого качества"]
     draft = prepare([file(NOTE), attachment], 1)
     ctx = SimpleNamespace(run=SimpleNamespace(params={"draft": draft}))
     res = Res()
@@ -207,3 +208,49 @@ def test_binding_does_not_prove_ambiguous_seller():
     d = prepare(files, 1, [{"file": 2, "start": 0, "inn": "123456789012"}])
     assert not logical(files, d["docs"], d["selected"])[1].is_winner
     assert not d["amounts"]["kp"]
+
+
+def test_readable_scan_needs_no_acknowledgement():
+    note = file(NOTE)
+    note.ocr_pages = 1
+    assert not prepare([note], 1)["errors"]
+    note.warnings = ["стр. 1: скан низкого качества"]
+    assert any("чёткий" in e for e in prepare([note], 1)["errors"])
+
+
+def test_scan_does_not_override_other_evidence():
+    from types import SimpleNamespace
+
+    from epoz.checks.positions import contribute
+    from epoz.checks.rules import Res
+
+    attachment = file(KP, 2)
+    attachment.ocr_pages = 1
+    attachment.warnings = ["стр. 1: скан низкого качества"]
+    ctx = SimpleNamespace(
+        run=SimpleNamespace(params={"draft": prepare([file(NOTE), attachment], 1)})
+    )
+    res = Res()
+    res.add("Записка", "ok", quote={"file_id": 1, "page": 1})
+    res.add("КП", "fail", quote={"file_id": 2, "page": 1})
+    contribute(ctx, res, "1.1")
+    assert [i["status"] for i in res.items] == ["ok", "insufficient"]
+
+
+def test_retry_cannot_discard_amounts():
+    from app.ingest.ocr import OcrResult, _prefer_retry
+
+    first = OcrResult(["Итого 100,00 руб. ИНН 1234567890"], 52)
+    assert not _prefer_retry(first, OcrResult(["Итого 100,00 руб. Наименование поставщика"], 92))
+    assert _prefer_retry(first, OcrResult(["Итого 100.00 руб. ИНН 1234567890"], 92))
+
+
+def test_invoice_row_after_address_and_header():
+    from epoz.checks.positions import scan_rows
+
+    f = file(
+        "Дом 28\nТовары (услуги) Количество Цена Сумма 1[Ключ 7811-0043 206 шт 916.50 188 799.00"
+    )
+    (row,) = scan_rows(f)
+    assert row["values"]["number"] == "1"
+    assert row["values"]["name"].strip() == "Ключ 7811-0043"

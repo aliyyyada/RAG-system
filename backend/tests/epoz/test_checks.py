@@ -808,7 +808,11 @@ async def test_prepared_flow(client, check_env, tmp_path, monkeypatch):
     path = tmp_path / "a.docx"
     doc.save(path)
     headers = check_env["member"]
-    rid = (await _start(client, headers, {path.name: path}, winner=None)).json()["id"]
+    response = await client.post(
+        "/api/checks", files=[("files", (path.name, path.read_bytes(), DOCX))], headers=headers
+    )
+    assert response.status_code == 201
+    rid = response.json()["id"]
     await _execute(rid)
     url = f"/api/checks/{rid}"
     run = (await client.get(url, headers=headers)).json()
@@ -818,8 +822,7 @@ async def test_prepared_flow(client, check_env, tmp_path, monkeypatch):
     change = dict(
         action="start",
         version=1,
-        selected=draft["selected"],
-        docs=[dict(file=run["files"][0]["id"], start=0, role="note")],
+        docs=[dict(file=run["files"][0]["id"], start=0, role=None)],
     )
     for h, extra, expected in [
         (check_env["outsider"], {}, 404),

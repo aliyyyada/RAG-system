@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pydantic import BaseModel, Field
 
 from epoz.checks.llm import ask_json
-from epoz.checks.rules import FAIL, INSUFFICIENT, MANUAL, OK
+from epoz.checks.rules import FAIL, INSUFFICIENT, OK
 from epoz.checks.textutil import norm_ws, sq
 
 SOURCE = "KODIFIKATORS.dbo.K_ЕНС"
@@ -327,8 +327,6 @@ async def check_field(ctx, res, result, file, pos, quote, key, label):
     status = INSUFFICIENT
     if error:
         reason = error
-        if not records and ctx.cache.get("ens", {}).get("error"):
-            status = MANUAL
     elif not ref:
         reason = "Несколько записей ЕНС" if records else "Позиция не найдена в ЕНС"
     elif not actual or not (expected or key == "name" and ref["full"]):
@@ -380,11 +378,17 @@ async def check_field(ctx, res, result, file, pos, quote, key, label):
     else:
         status, reason = FAIL, "Значение отличается от закреплённого за позицией ЕНС"
     result["checks"].append(dict(field=key, file_id=file.id, status=status, reason=reason))
+    if key == "okved" and actual:
+        res.values.setdefault("okved2_codes", []).append(actual)
+    if error and ctx.cache.get("ens", {}).get("error") and not records:
+        # Одна причина для всего отчёта. Исходные поля остаются в values.ens.
+        if "ens_unavailable" not in res.values:
+            res.values["ens_unavailable"] = error
+            res.add("Справочник ЕНС", INSUFFICIENT, f"Сверка недоступна. {error}.")
+        return
     res.add(
         f"{label} · {file.name} №{result['position']} {pos.name or result['observed']['name']} (ЕНС {code or '—'})",
         status,
         f"Документ: {actual or '—'}. {SOURCE}: {expected or '—'}. {reason}.",
         quote,
     )
-    if key == "okved" and actual:
-        res.values.setdefault("okved2_codes", []).append(actual)

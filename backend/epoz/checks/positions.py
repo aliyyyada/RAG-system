@@ -309,6 +309,7 @@ FIELDS = {
 
 
 def contribute(ctx, res, code):
+    previous = [item["status"] for item in res.items]
     draft = ctx.run.params["draft"]
     m = draft["matrix"]
     items = m["items"]
@@ -419,25 +420,46 @@ def contribute(ctx, res, code):
         "1.3": {"contract", "conditions"},
         "2.1": {"competition", "conditions"},
         "2.3": {"contract"},
-        "6.9": {"contract", "kp", "nmc", "competition"},
+        "4.1": {"contract"},
+        "4.3": {"contract"},
+        "4.4": {"contract"},
+        "5.4": {"contract"},
+        "5.7": {"contract", "kp"},
+        "6.9": {"note", "contract", "kp", "nmc", "competition"},
+        "7.3": {"competition", "kp"},
+        "7.4": {"contract", "kp"},
     }
     scans = [
         d
         for d in docs.values()
         if d["ocr"] and d["kind"] in relevant.get(code, {x["kind"] for x in docs.values()})
     ]
-    if not code.startswith("3.") and any(not d["reviewed"] for d in scans):
+    # Скан сам по себе не опровергает данные других документов.
+    weak = [d for d in scans if d.get("weak_ocr", True) and not d["reviewed"]]
+    if not code.startswith("3.") and weak:
         for item in res.items:
-            if item["status"] in ("ok", "fail"):
+            quote = item.get("quote") or {}
+            source_id, page = quote.get("file_id"), quote.get("page")
+            # Без ссылки учитываем только источники данного критерия или
+            # вывод об отсутствии документа, который мог не распознаться.
+            if source_id is None and code not in relevant and code != "1.1":
+                evidence_ids = {q.get("file_id") for q in res.quotes}
+                if evidence_ids and not any(d["file"] in evidence_ids for d in weak):
+                    continue
+            affected = any(
+                (source_id is None or source_id == d["file"])
+                and (not page or d["page"] <= page <= d["last"])
+                for d in weak
+            )
+            if affected and item["status"] in ("ok", "fail"):
                 item["status"] = "insufficient"
-                item["note"] = "Требуется сверка OCR. " + item.get("note", "")
-        res.add("Качество OCR", "insufficient", "Есть неподтверждённый скан.")
+                item["note"] = "Низкое качество распознавания. " + item.get("note", "")
     if not code.startswith("3.") and scans and all(d["reviewed"] for d in scans):
         res.values["ocr_confirmed"] = [d["id"] for d in scans]
         for item in res.items:
             if item.get("quote") and any(d["file"] == item["quote"].get("file_id") for d in scans):
                 item["note"] = item.get("note", "") + " · OCR сверен вручную"
-    if res.items:
+    if res.items and (not res.summary or previous != [item["status"] for item in res.items]):
         res.summary = ""
         res.finish(
             "Проверенные поля соответствуют требованию.", "См. расхождения и источники по позициям."
@@ -475,7 +497,7 @@ async def check_ens(ctx, res):
 def scan_rows(f):
     """Только строки с обозначением изделия и явной парой цен в счёте."""
     pattern = re.compile(
-        r"(?P<number>\d{1,4})[\s\[|]+(?P<name>[^\n]{1,90}?(?P<article>\d{3}\s?\d-\d{4})[^\n]{0,80}?)\s+(?:(?P<qty>\d+)[\s|]+(?P<unit>[A-Za-zА-Яа-я.]{1,5})|(?P<unit2>шт\.?|кг|м)\s+(?P<qty2>\d+))\s+(?P<price>\d+[.,]\d\d)\s+(?P<total>\d[\d ]*[.,]\d\d)",
+        r"(?<!\d)(?P<number>\d{1,4})[ \t\[|]+(?P<name>(?![^\n]{0,80}Количество\s+Цена\s+Сумма)[^\n]{1,90}?(?P<article>\d{3}\s?\d-\d{4})[^\n]{0,80}?)\s+(?:(?P<qty>\d+)[\s|]+(?P<unit>[A-Za-zА-Яа-я.]{1,5})|(?P<unit2>шт\.?|кг|м)\s+(?P<qty2>\d+))\s+(?P<price>\d+[.,]\d\d)\s+(?P<total>\d[\d ]*[.,]\d\d)",
         re.I,
     )
     for i, match in enumerate(pattern.finditer(f.text), 1):

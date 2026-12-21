@@ -178,7 +178,6 @@ async def _classify(
         if run.params.get("workflow"):
             old = run.params.get("draft", {})
             draft = await asyncio.to_thread(preparation.refresh, files, run.params["version"], old)
-            await positions.suggest(settings, draft["matrix"])
             run.params = {
                 **run.params,
                 "draft": draft,

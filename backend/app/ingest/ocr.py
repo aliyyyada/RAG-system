@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess  # noqa: S404 — запускаем только tesseract с фиксированными аргументами
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 from statistics import median
@@ -39,6 +39,17 @@ def tesseract_available() -> bool:
     return shutil.which("tesseract") is not None
 
 
+def _prefer_retry(baseline: OcrResult, sample: OcrResult) -> bool:
+    # Средняя уверенность растёт и при потере целых строк таблицы.
+    if sample.confidence <= baseline.confidence or len(sample.text) < max(5, len(baseline.text)):
+        return False
+
+    def numbers(text):
+        return Counter(re.findall(r"\d+(?:[.,]\d+)*", text.replace(",", ".")))
+
+    return numbers(baseline.text) <= numbers(sample.text)
+
+
 def ocr_image(
     image: Image.Image, languages: str, dpi: int, timeout: int, *, retry_invoice_row: bool = False
 ) -> OcrResult:
@@ -55,9 +66,7 @@ def ocr_image(
             if remaining > 1:
                 retry = _recognize(exe, candidate, languages, dpi, remaining)
                 sample = parse_tsv(retry)
-                if sample.confidence > baseline.confidence and len(sample.text) >= max(
-                    5, len(baseline.text) * 0.75
-                ):
+                if _prefer_retry(baseline, sample):
                     original, image = retry, candidate
         except (ParseError, ValueError, OSError, subprocess.TimeoutExpired):
             pass

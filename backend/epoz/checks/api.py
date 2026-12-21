@@ -132,7 +132,7 @@ async def start_check(
     settings: SettingsDep,
     request: Request,
     files: Annotated[list[UploadFile], File(description="Файлы пакета")],
-    roles: Annotated[list[str], Form(description="Роль каждого файла в том же порядке")],
+    roles: Annotated[list[str] | None, Form(description="Роли для прежних клиентов")] = None,
     winner: Annotated[int, Form(description="Номер файла-победителя КП (с нуля) или -1")] = -1,
     procurement_type: Annotated[Literal["sole_supplier", "competitive"] | None, Form()] = None,
     winner_name: Annotated[str, Form(max_length=250)] = "",
@@ -149,6 +149,8 @@ async def start_check(
         )
     if not files or len(files) > settings.check_max_files:
         raise _err(422, "bad_files", f"Загрузите от 1 до {settings.check_max_files} файлов")
+    if roles is None:
+        roles = ["other"] * len(files) if PROFILE else []
     if len(roles) != len(files) or any(r not in ROLES for r in roles):
         raise _err(422, "bad_roles", "У каждого файла должна быть роль из списка")
     if winner != -1 and (not 0 <= winner < len(files) or roles[winner] != "kp"):
@@ -687,12 +689,12 @@ async def _change(run, session, settings, change, upload):
         raise _err(422, "segments", str(exc)) from None
     run.params = {**params, "version": version, "draft": draft}
     if change.action == "start":
-        if draft["errors"] or not change.selected:
+        if draft["errors"] or not draft["selected"]:
             raise _err(422, "scope", " ".join(draft["errors"]) or "Подтвердите поставщика")
         run.params = {
             **run.params,
             "approved": version,
-            "winner_name": draft["suppliers"][change.selected] or change.selected,
+            "winner_name": draft["suppliers"][draft["selected"]] or draft["selected"],
             "procurement_type": "sole_supplier",
             "procurement_basis": draft["basis"],
         }

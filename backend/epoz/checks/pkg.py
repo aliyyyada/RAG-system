@@ -73,6 +73,7 @@ class FileData:
     role_unresolved: bool = False
     logical_id: str = ""
     supplier_inn: str = ""
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def identity(self) -> str:
@@ -218,6 +219,7 @@ async def load_files(session: AsyncSession, run: CheckRun) -> list[FileData]:
             ocr_pages=cf.ocr_pages,
             pages=cf.pages,
             extracted=dict(cf.extracted or {}),
+            warnings=(cf.external_meta or {}).get("warnings") or [],
             role_unresolved=run.package_id is not None and not cf.role_detected,
         )
         if cf.document_id is not None:

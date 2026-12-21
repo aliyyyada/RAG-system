@@ -254,13 +254,19 @@ def describe(f, start, end, edit):
                     quote=m[0],
                 )
             )
+    first = page(raw, start + max(0, raw[start:end].find(body[:20])))
+    last = page(raw, max(start, end - 1))
+    weak = any(
+        not (match := re.match(r"стр[.] (\d+):", warning)) or first <= int(match[1]) <= last
+        for warning in f.warnings
+    )
     return dict(
         id=f"{f.id}:{start}",
         file=f.id,
         start=start,
         end=end,
-        page=page(raw, start + max(0, raw[start:end].find(body[:20]))),
-        last=page(raw, max(start, end - 1)),
+        page=first,
+        last=last,
         auto=auto,
         role=label,
         confirmed=edit.get("role"),
@@ -276,6 +282,7 @@ def describe(f, start, end, edit):
         evidence=title or body[:180],
         status=f.parse_status,
         ocr=f.scanned,
+        weak_ocr=f.scanned and weak,
         reviewed=bool(edit.get("reviewed")),
     )
 
@@ -398,7 +405,9 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
             if a["kind"] == profile["amount"]
         ]
         if len(note_files) != 1:
-            errors.append("Уточните границы одной действующей пояснительной записки.")
+            errors.append(
+                "Для проверки нужна одна пояснительная записка. Проверьте её наличие и роль."
+            )
         if any(
             Decimal(m[1].replace(" ", "").replace(",", ".")) >= Decimal(profile["limit"])
             for m in re.finditer(
@@ -418,10 +427,18 @@ def prepare(files, version, edits=None, basis=BASIS, winner="", links=None, fixe
     if selected not in chosen or len(chosen) != (profile or PROFILES[BASIS])["suppliers"]:
         errors.append("Нужны непротиворечивые сведения о выборе одного поставщика с ИНН.")
     if any(
-        d["ocr"] and not d["reviewed"] and d["kind"] in ("note", "competition", "contract")
+        d["weak_ocr"]
+        and not d["reviewed"]
+        and (
+            d["kind"] == "note"
+            or d.get("selection_quote")
+            or any(e["selected"] for e in d["entities"])
+        )
         for d in docs
     ):
-        errors.append("Сверьте распознанные реквизиты с оригиналом и подтвердите чтение.")
+        errors.append(
+            "Не удалось надёжно прочитать основание, сумму или поставщика. Нужен более чёткий документ."
+        )
     offers = [d for d in docs if d["kind"] == "kp"]
     amounts = {key: [] for key in ("note", "contract", "nmc", "kp")}
     for d in docs:
