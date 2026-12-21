@@ -14,11 +14,8 @@ import { formatDateTime } from '@/utils/format'
 interface Row {
   key: number
   file: File
-  role: string
 }
 const external = integrated()
-const previewId = ref<number | null>(null)
-const previewFile = computed(() => run.value?.files.find(file => file.id === previewId.value))
 const router = useRouter()
 let runId = 0
 const stages: Record<string, string> = {
@@ -39,7 +36,6 @@ const error = ref<string | null>(null)
 const busy = ref(false)
 const dragging = ref(false)
 const showResults = ref(false)
-const onlyIssues = ref(false)
 const filterStatus = ref('')
 const openCode = ref<string | null>(null)
 const evidenceFileId = ref<number | null>(null)
@@ -70,11 +66,11 @@ const percent = computed(() => {
 const stageText = computed(() => {
   const r = run.value
   if (!r) return ''
-  if (r.status === 'preparing') return 'Проверьте документы и подтвердите поставщика'
+  if (r.status === 'preparing') return 'Предпроверка завершена'
   if (r.status === 'queued') return 'В очереди на проверку…'
   if (r.status === 'error') return 'Проверка не удалась'
   if (r.status === 'done') return 'Проверка завершена'
-  if (external && r.progress.stage && stages[r.progress.stage]) {
+  if (r.progress.stage && stages[r.progress.stage]) {
     const count = ['extracting', 'classifying'].includes(r.progress.stage) ? ` · ${r.progress.done ?? 0} из ${r.files.length}` : ''
     return stages[r.progress.stage] + count
   }
@@ -135,7 +131,7 @@ async function add(files: File[]) {
   const room = cfg.value.limits.max_files - rows.value.length
   if (files.length > room) error.value = `В пакете не больше ${cfg.value.limits.max_files} файлов`
   const take = files.slice(0, Math.max(0, room))
-  for (const f of take) rows.value.push({ key: seq++, file: f, role: 'other' })
+  for (const f of take) rows.value.push({ key: seq++, file: f })
   rows.value.sort((a, b) => a.file.name.localeCompare(b.file.name, 'ru', { numeric: true }))
 }
 const onPick = (e: Event) => {
@@ -163,13 +159,11 @@ async function start() {
     const form = new FormData()
     rows.value.forEach((r) => {
       form.append('files', r.file)
-      form.append('roles', r.role)
     })
     run.value = await checkApi.start(form)
     openCode.value = null
     evidenceFileId.value = null
     filterStatus.value = ''
-    onlyIssues.value = false
     rows.value = []
     showResults.value = false
     schedule()
@@ -196,27 +190,22 @@ async function clear() {
 const blocks = computed(() => {
   const out: { block: number; title: string; items: CheckResult[] }[] = []
   for (const r of run.value?.results ?? []) {
-    if (filterStatus.value && r.status !== filterStatus.value) continue
-    if (onlyIssues.value && (r.status === 'ok' || r.status === 'not_required')) continue
+    if (filterStatus.value && (r.status ?? 'none') !== filterStatus.value) continue
     let b = out.find((x) => x.block === r.block)
     if (!b) out.push((b = { block: r.block, title: r.block_title, items: [] }))
     b.items.push(r)
   }
   return out
 })
-const reportCounts = computed(() => {
-  const counts = run.value?.counts
-  if (!counts) return []
-  return [
-    { status: 'ok', count: counts.ok },
-    { status: 'fail', count: counts.fail },
-    { status: 'warn', count: counts.warn },
-    { status: 'insufficient', count: counts.insufficient ?? 0 },
-    { status: 'clarify', count: counts.clarify ?? 0 },
-    { status: 'manual', count: counts.manual ?? 0 },
-    { status: 'not_required', count: counts.not_required ?? 0 },
-  ] as const
-})
+function filterBy(status: string) {
+  filterStatus.value = filterStatus.value === status ? '' : status
+  openCode.value = null
+  evidenceFileId.value = null
+}
+const reportCounts = computed(() => Object.keys(STATUS).map(key => {
+  const status = key as keyof typeof STATUS
+  return { status, count: run.value?.results.filter(r => (r.status ?? 'none') === status).length ?? 0 }
+}).filter(entry => entry.status !== 'none' || entry.count))
 const requirementText = (result: CheckResult) =>
   result.description.replace(/^Инструкция «Проверка\(1\)\.docx», п\. [\d.]+\. /u, '')
 const resultSummary = (result: CheckResult) => {
@@ -247,7 +236,7 @@ const evidence = computed(() => {
   const quotes = [...findings, ...result.quotes, ...result.items.flatMap(item => item.quote ? [item.quote] : [])]
   return current.files.flatMap(file => {
     const matches = quotes.filter(q => q.file_id === file.id || (
-      q.file_id === undefined && q.file === file.name && current.files.filter(f => f.name === q.file).length === 1
+      q.file_id == null && q.file === file.name && current.files.filter(f => f.name === q.file).length === 1
     ))
     const unique = [...new Map(matches.map(q => [JSON.stringify([q.page, q.text]), q])).values()]
     const available = result.values.available_files?.some(f => f.file_id === file.id)
@@ -280,7 +269,7 @@ async function exportReport(id: number) {
       <div class="grow">
         <h1>Проверка ЕПоЗ</h1>
         <p v-if="external">{{ run ? `АРМ «Договор» · Пакет № ${run.package_id} · Документов: ${run.files.length}` : 'АРМ «Договор»' }}</p>
-        <p v-else>Загрузите документы закупочного пакета и нажмите «Проверить»: система сверит их с Единым положением о закупке.</p>
+        <p v-else>Загрузите документы для автоматического определения ролей.</p>
       </div>
     </div>
     <FormError :message="error" style="margin-bottom: 12px" />
@@ -314,7 +303,7 @@ async function exportReport(id: number) {
           </table>
           <div style="margin-top: 14px; display: flex; gap: 12px; align-items: center">
             <button class="btn btn-primary" type="button" data-testid="check-start" :disabled="busy || !rows.length || active" @click="start">
-              <AppIcon name="check" />Подготовить пакет
+              <AppIcon name="check" />Предпроверка
             </button>
             <span v-if="cfg.customer_group" class="small muted">Группа заказчика: {{ cfg.customer_group }}</span>
           </div>
@@ -330,47 +319,12 @@ async function exportReport(id: number) {
           <div v-if="!external && active" class="progress" style="margin-bottom: 8px"><i :style="{ width: percent + '%' }"></i></div>
           <div class="small" style="margin-bottom: 12px" data-testid="check-stage">{{ stageText }}<template v-if="!external && active"> · {{ percent }}%</template></div>
           <FormError :message="run.error" />
-          <PreparationPanel v-if="run.params.draft && !active" :key="run.id + '-' + run.params.draft.version" :run="run" :draft="run.params.draft" @changed="refreshDraft" />
-          <div v-if="external && run.status !== 'preparing'" class="small">
-            <p>Тип закупки — {{ run.params.procurement_type ? procurementLabels[run.params.procurement_type] : 'не определён' }} · Основание — {{ run.params.procurement_basis || 'не установлено' }} · Победитель — {{ winnerLabel }}</p>
-            <p v-if="run.incomplete" class="badge b-warn">Данные неполные. Проверьте ошибки чтения и роли в списке файлов.</p>
-          </div>
-          <details v-if="run.status !== 'preparing'" class="file-details" :open="external || run.status !== 'done'">
-            <summary>Обработка файлов</summary>
-          <table class="tbl" style="margin-bottom: 14px">
-            <thead><tr><th>Файл</th><th>Роль</th><th>Что распознано</th></tr></thead>
-            <tbody>
-              <tr v-for="f in run.files" :key="f.id">
-                <td>
-                  <button v-if="external && f.format" type="button" class="btn btn-secondary btn-sm" @click="previewId = previewId === f.id ? null : f.id">{{ f.name }}</button>
-                  <span v-else>{{ f.name }}</span><span v-if="f.is_winner" class="badge b-accent" style="margin-left: 6px">победитель</span></td>
-                <td>
-                  {{ f.role_label }}
-                  <details v-if="external && f.classification" class="small">
-                    <summary>Обоснование</summary>{{ f.classification.reason }}
-                    <p v-for="(q,i) in f.classification.evidence" :key="i">{{ q }}</p>
-                  </details>
-                  <span v-if="f.role_detected && f.role_detected !== f.role" class="badge b-warn" :title="'По содержимому похоже на: ' + f.role_detected_label">проверьте роль</span>
-                </td>
-                <td class="small">
-                  <span v-if="f.parse_status === 'error'" class="badge b-danger">{{ f.parse_error }}</span>
-                  <template v-else-if="f.parse_status === 'done'">
-                    {{ f.pages ? f.pages + ' стр.' : '' }}<span v-if="f.ocr_pages"> · распознано OCR: {{ f.ocr_pages }}</span>
-                    <span v-if="external && f.data.number"> · № {{ f.data.number }}</span>
-                    <span v-if="external && f.data.date"> · {{ f.data.date }}</span>
-                    <span v-if="f.data.supplier"> · {{ f.data.supplier }}</span>
-                    <span v-if="f.data.inn"> · ИНН {{ f.data.inn }}</span>
-                    <span v-if="f.data.total"> · итого {{ f.data.total }}</span>
-                  </template>
-                  <span v-else class="muted">ожидает</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-            <CheckEvidence v-if="external && previewFile" :key="previewFile.id" :run-id="run.id" :file="previewFile" :quotes="[]" />
-          </details>
+          <PreparationPanel v-if="run.params.draft && run.status === 'preparing'" :key="run.id + '-' + run.params.draft.version" :run="run" :draft="run.params.draft" @changed="refreshDraft" />
+          <ul v-if="active" class="file-list small">
+            <li v-for="file in run.files" :key="file.id">{{ file.name }}</li>
+          </ul>
           <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center">
-            <button class="btn btn-primary" type="button" data-testid="check-open" :disabled="!run.results.some((r) => r.status)" @click="showResults = true">Показать результат</button>
+            <button v-if="run.results.some(r => r.status)" class="btn btn-primary" type="button" data-testid="check-open" @click="showResults = true">Показать результат</button>
             <span class="grow"></span>
             <button v-if="!external" class="btn btn-secondary btn-sm" type="button" :disabled="busy" @click="clear">Очистить данные</button>
           </div>
@@ -389,12 +343,12 @@ async function exportReport(id: number) {
             <div v-if="run.params.procurement_basis"><dt class="muted">Основание</dt><dd>{{ run.params.procurement_basis }}</dd></div>
           </dl>
           <div class="report-counts" aria-label="Итоги по статусам">
-            <span v-for="{ status, count } in reportCounts" :key="status" class="badge" :class="st(status).cls">
-              {{ count }} {{ st(status).text }}
-            </span>
+            <button type="button" class="badge b-neutral" :aria-pressed="!filterStatus" @click="filterBy('')">Все · {{ run.results.length }}</button>
+            <button v-for="{ status, count } in reportCounts" :key="status" type="button" class="badge" :class="STATUS[status].cls"
+              :aria-pressed="filterStatus === status" :disabled="!count" @click="filterBy(status)">
+              {{ count }} {{ STATUS[status].text }}
+            </button>
           </div>
-          <select class="select" v-model="filterStatus" aria-label="Статус проверки"><option value="">Все статусы</option><option v-for="(_, key) in STATUS" :key="key" :value="key">{{ STATUS[key].text }}</option></select>
-          <label class="report-filter small"><input v-model="onlyIssues" type="checkbox" /> Только замечания</label>
         </div>
         <div class="report-layout">
           <div class="report-list">
@@ -429,12 +383,12 @@ async function exportReport(id: number) {
           <aside class="report-evidence" aria-label="Документы по пункту отчёта">
             <template v-if="selectedResult">
               <h4>Документы по пункту {{ selectedResult.code }}</h4>
-              <div v-if="evidence.length > 1" class="document-picker" aria-label="Выбор документа">
-                <button v-for="entry in evidence" :key="entry.file.id" type="button" class="btn btn-secondary btn-sm"
-                  :aria-pressed="activeEvidence?.file.id === entry.file.id" @click="evidenceFileId = entry.file.id">
-                  {{ entry.file.name }}
-                </button>
-              </div>
+              <select v-if="evidence.length > 1" class="select document-picker" aria-label="Выбор документа"
+                :value="activeEvidence?.file.id" @change="evidenceFileId = Number(($event.target as HTMLSelectElement).value)">
+                <option v-for="entry in evidence" :key="entry.file.id" :value="entry.file.id">
+                  {{ entry.file.name }}{{ evidence.some(e => e.file.name === entry.file.name && e.file.id !== entry.file.id) ? ' · № ' + entry.file.id : '' }}
+                </option>
+              </select>
               <CheckEvidence v-if="activeEvidence" :key="`${run.id}-${selectedResult.code}-${activeEvidence.file.id}`"
                 :run-id="run.id" :file="activeEvidence.file" :quotes="activeEvidence.quotes" />
               <p v-else class="small muted">К этому пункту не приложены фрагменты документов.</p>
@@ -453,23 +407,24 @@ async function exportReport(id: number) {
 </template>
 
 <style scoped>
-.file-details { margin-bottom: 14px; }
+.file-list { overflow-wrap: anywhere; }
 summary { cursor: pointer; }
 .report-header { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 12px 24px; padding-bottom: 16px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
 .report-meta { display: grid; gap: 3px; margin: 0; overflow-wrap: anywhere; }
 .report-meta div { display: flex; gap: 8px; }
 .report-meta dd { margin: 0; font-weight: 600; }
 .report-counts { display: flex; flex: 1; align-self: center; flex-wrap: wrap; gap: 6px; }
-.report-filter { align-self: center; white-space: nowrap; }
+.report-counts button { cursor: pointer; padding: 6px 10px; }
+.report-counts button:disabled { opacity: .6; cursor: default; }
+.report-counts button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: 1px; }
+.report-counts button:focus-visible { box-shadow: 0 0 0 4px var(--accent); }
 .report-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 22px; }
 .report-list { min-width: 0; max-height: 60vh; overflow: auto; padding-right: 12px; border-right: 1px solid var(--line); }
 .report-block + .report-block { margin-top: 20px; }
 .report-block h4, .report-evidence h4 { margin: 0 0 8px; }
 .report-evidence { min-width: 0; }
 .report-empty { display: grid; place-items: center; min-height: 260px; margin: 0; padding: 16px; text-align: center; background: var(--surface-2); }
-.document-picker { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.document-picker button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
-.document-picker button[aria-pressed="true"] { border-color: var(--accent); background: var(--surface-2); }
+.document-picker { width: 100%; margin-bottom: 8px; }
 @media (max-width: 800px) {
   .report-layout { grid-template-columns: minmax(0, 1fr); }
   .report-list { max-height: 40vh; border-right: 0; }
