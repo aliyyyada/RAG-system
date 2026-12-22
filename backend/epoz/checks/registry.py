@@ -1,33 +1,45 @@
-"""Сверка реквизитов в пределах выбранного пакета."""
+"""Пункт 1.1, шаг 2 — реквизиты поставщика в записке и приложенной выписке."""
 
 import re
 
-from epoz.checks.preparation import ORG, org_key
 from epoz.checks.textutil import norm_ws
 
-FIELDS = {
-    "ИНН": r"ИНН(?: юридического лица)?\s*[:№]?\s*(\d{10}(?:\d{2})?)\b",
-    "КПП": r"КПП(?: юридического лица)?\s*[:№]?\s*(\d{9})\b",
-    "ОГРН": r"ОГРН\s*[:№]?\s*(\d{13})\b",
-    "Адрес": r"(?:адрес юридического лица|юридический адрес|адрес места нахождения)\s*:?\s*([^;\n]+)",
-}
+FIELDS = {"ИНН": r"\d{10}(?:\d{2})?", "КПП": r"\d{9}", "ОГРН": r"\d{13}"}
 
 
 def details(f, inn):
     text = re.sub(r"[ \t]+", " ", f.text.replace("|", " "))
-    if f.role == "contract":
-        sections = re.split(r"(?im)^(?=(?:поставщик|покупатель|заказчик)\s*:)", text)
-        candidates = [s for s in sections if inn in s or re.match("поставщик", s, re.I)]
-        if len(candidates) == 1:
-            text = candidates[0]
-    values = {
-        k: {norm_ws(x) for x in re.findall(pattern, text, re.I)} for k, pattern in FIELDS.items()
-    }
-    names = list(ORG.finditer(text))
-    if inn in text and f.role != "registry":
-        names = [m for m in names if m.end() <= text.index(inn)][-1:]
-    values["Наименование"] = {m[0] for m in names}
-    return {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
+    full = text
+    if f.role == "note" and inn and inn in text:
+        text = text[max(0, text.index(inn) - 12) :]
+    text = re.split(
+        r"как с единственным поставщиком|обоснование закупки"
+        if f.role == "note"
+        else r"сведения (?:о лице,? имеющем право|об учредителях|об участниках|о держателе реестра)",
+        text,
+        maxsplit=1,
+        flags=re.I,
+    )[0]
+    values = {}
+    for key, pattern in FIELDS.items():
+        explicit = re.findall(
+            rf"\b{key} юридического лица\s*[:№]?\s*({pattern})\b",
+            full if f.role == "registry" else text,
+            re.I,
+        )
+        found = set(explicit or re.findall(rf"\b{key}\s*[:№]?\s*({pattern})\b", text, re.I))
+        if len(found) == 1:
+            values[key] = found.pop()
+    address = re.search(
+        r"(?:адрес юридического лица|юридический адрес|адрес места нахождения)"
+        r"\s*:?\s*(\d{6}\b[^;\n]*?(?:\n[ \t]*(?!\d+ |---)[А-ЯЁа-яё][^;\n]*)*?)"
+        r"(?=[;\n]|$|,?\s+(?:ИНН|КПП|ОГРН|ГРН)\b)",
+        text,
+        re.I,
+    )
+    if address:
+        values["Адрес"] = norm_ws(address[1]).rstrip(",. ")
+    return values
 
 
 def compare_registry(ctx, res, note):
@@ -38,42 +50,57 @@ def compare_registry(ctx, res, note):
         res.add("Реквизиты поставщика", "not_required", "Выписка ЕГРЮЛ не приложена.")
         return
     inn = ctx.run.params["draft"]["selected"]
+    actual = details(note, inn)
+    matches = []
     for source in sources:
+        if not source.ok or not re.search(REGISTRY, norm_ws(source.text), re.I):
+            continue
         ref = details(source, inn)
-        if not source.ok or not re.search(REGISTRY, source.text, re.I) or not ref.get("ИНН"):
-            res.add(
-                "Выписка ЕГРЮЛ", "insufficient", "Не удалось прочитать выписку или подтвердить ИНН."
+        same_ogrn = actual.get("ОГРН") and actual["ОГРН"] == ref.get("ОГРН")
+        if ref.get("ИНН") == inn or same_ogrn:
+            matches.append((source, ref))
+    if not matches:
+        res.add(
+            "Выписка ЕГРЮЛ",
+            "insufficient",
+            "Не найдена читаемая выписка выбранного поставщика с ИНН " + inn + ".",
+        )
+        return
+    missing, equal = [], []
+    for field in [*FIELDS, "Адрес"]:
+        a = actual.get(field)
+        refs = {r[field]: f for f, r in matches if r.get(field)}
+        if not a or not refs:
+            where = (
+                "в записке и выписке"
+                if not a and not refs
+                else "в записке"
+                if not a
+                else "в выписке"
             )
+            missing.append(f"{field} ({where})")
             continue
-        if ref["ИНН"] != inn and (
-            not ref.get("Наименование")
-            or org_key(ref["Наименование"]) != org_key(ctx.run.params["winner_name"])
-        ):
+        normalize = _registry_address_key if field == "Адрес" else str
+        if len({normalize(b) for b in refs}) != 1:
             res.add(
-                "Выписка ЕГРЮЛ",
+                "ЕГРЮЛ · " + field,
                 "insufficient",
-                "Не подтверждена принадлежность выбранному поставщику.",
+                "В выписках разные значения — " + ", ".join(refs),
             )
             continue
-        if not ctx.role("contract"):
-            res.add("Договор", "insufficient", "Нет реквизитов договора.")
-        for f in [note, *ctx.role("contract")]:
-            actual = details(f, inn)
-            for field in [*FIELDS, "Наименование"]:
-                a, b = actual.get(field), ref.get(field)
-                status = "insufficient"
-                if a and b:
-                    normalize = {"Наименование": org_key, "Адрес": _registry_address_key}.get(
-                        field, str
-                    )
-                    if normalize(a) and normalize(a) == normalize(b):
-                        status = "ok"
-                    elif not f.scanned and not source.scanned:
-                        status = "clarify" if field == "Адрес" else "fail"
-                    res.quotes.extend([source.quote(b), f.quote(a)])
-                res.add(
-                    "ЕГРЮЛ · " + field,
-                    status,
-                    f"{f.name} ({f.role}) — {a or 'нет данных'}. {source.name} — {b or 'нет данных'}.",
-                    source.quote(b) if b else None,
-                )
+        b, source = next(iter(refs.items()))
+        res.quotes.extend([source.quote(b), note.quote(a)])
+        if normalize(a) and normalize(a) == normalize(b):
+            equal.append(field)
+            continue
+        uncertain = field == "Адрес" or note.scanned or source.scanned
+        res.add(
+            "ЕГРЮЛ · " + field,
+            "insufficient" if uncertain else "fail",
+            f"В записке — {a}. В выписке «{source.name}» — {b}.",
+            source.quote(b),
+        )
+    if equal:
+        res.add("ЕГРЮЛ", "ok", "С запиской совпадают " + ", ".join(equal) + ".")
+    if missing:
+        res.add("ЕГРЮЛ", "insufficient", "Не удалось извлечь " + ", ".join(missing) + ".")

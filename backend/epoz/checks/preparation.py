@@ -60,6 +60,16 @@ INVOICE = re.compile(r"\bсч[её]т\s+(?:на оплату\s+)?№\s*[\w/-]+",
 
 
 def cuts(raw):
+    # Колонтитул ЕГРЮЛ повторяется на каждой странице одной выписки.
+    registry = re.compile(
+        r"выписка\s+из\s+(?:егрюл|единого государственного реестра юридических лиц)", re.I
+    )
+    if (
+        registry.search(pkg.clean_text(raw)[:250])
+        and not any(not registry.match(h[1]) for h in HEAD.finditer(raw))
+        and len(set(re.findall(r"ОГРН\s*[:№]?\s*(\d{13})", raw, re.I))) <= 1
+    ):
+        return [0]
     marks = [0]
     previous = None
     # Банковские реквизиты продавца часто стоят перед заголовком счёта.
