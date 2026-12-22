@@ -35,6 +35,7 @@ LABELS = {
     "vat": "НДС",
     "full": "Полное наименование",
     "terms": "Условия",
+    "gross_price": "Цена с НДС",
 }
 EDITABLE = {"name", "article", "model", "spec", "unit", "qty", "code", "ntd", "okpd", "okved"}
 
@@ -58,6 +59,9 @@ def rows(f):
                 key = next((k for k, p in HEADERS.items() if re.search(p, sq(cell))), None)
                 if key:
                     header.setdefault(key, i)
+            for i, cell in enumerate(row):
+                if sq(cell).startswith(("наименованиекаждойединицы", "наименованиепродукции")):
+                    header["name"] = i
             if any(sq(c).startswith("нмц(опред") for c in row):
                 header["price"] = next(
                     i for i, c in enumerate(row) if sq(c).startswith("нмц(опред")
@@ -72,7 +76,21 @@ def rows(f):
                 continue
             if len(row) != width or not columns:
                 continue
-            values = {k: norm_ws(row[i]) for k, i in columns.items() if row[i].strip()}
+            values = {
+                k: norm_ws(row[i])
+                for k, i in columns.items()
+                if sq(row[i]).strip(".")
+                not in {"", "-", "—", "нет", "отсутствует", "неуказано", "н/д"}
+            }
+            if f.role == "competition" and "price" in columns:
+                # Только числовые колонки предложений, без колонки последнего прихода.
+                offers = []
+                for cell in reversed(row[: columns["price"]]):
+                    if not re.fullmatch(r"[\d ]+[,.]\d{2}", cell.strip()):
+                        break
+                    offers.append(cell.strip())
+                if offers:
+                    values["offer_prices"] = list(reversed(offers))
             if (
                 f.role == "competition"
                 and "number" in columns
@@ -106,6 +124,7 @@ def rows(f):
                 role=f.role,
                 table=table_id,
                 row=row_id,
+                offer_prices=values.pop("offer_prices", []),
                 values=values,
                 source=evidence,
                 ocr=f.scanned,
@@ -114,7 +133,83 @@ def rows(f):
             )
 
 
+def designation(text):
+    return (
+        re.sub(
+            r"\s+",
+            "",
+            text.casefold().replace("ё", "е").translate(str.maketrans("схавекморт", "cxabekmopt")),
+        )
+        .replace("–", "-")
+        .replace("—", "-")
+    )
+
+
+def identifiers(name):
+    """Обозначения изделий, исключая список совместимого оборудования."""
+    name = re.split(r"\s+для\s+", name, maxsplit=1, flags=re.I)[0]
+    return {
+        designation(s)
+        for s in re.findall(
+            r"(?<![а-яa-z0-9])(?:[a-zа-я]{2,6}[-–]\s*[a-zа-я]{0,4}\d{2,6}[a-zа-я]{0,3}|\d{3,5}[a-zа-я]\d{3,6})(?![а-яa-z0-9])",
+            name,
+            re.I,
+        )
+    }
+
+
+def equivalent(a, b):
+    # Один и тот же артикул не отменяет явно разных размеров и исполнения.
+    left, right = a.get("name", ""), b.get("name", "")
+    if not left or not right:
+        return False
+    if any(
+        key(k, a[k]) != key(k, b[k])
+        for k in ("code", "article", "model", "ntd", "spec")
+        if a.get(k) and b.get(k)
+    ):
+        return False
+    if designation(left) == designation(right):
+        return True
+    models = identifiers(left) & identifiers(right)
+    if not models and not any(a.get(k) and b.get(k) for k in ("code", "article", "model")):
+        return False
+
+    def terms(value):
+        return set(re.findall(r"[а-яёa-z]{3,}", value.casefold().replace("кпюч", "ключ")))
+
+    shared = terms(left) & terms(right) - {"гост", "для", "под", "без", "или", "комплект"}
+    if not shared or (
+        not models
+        and not (a.get("article") and b.get("article"))
+        and not (a.get("model") and b.get("model"))
+        and len(shared) < 2
+    ):
+        return False
+    for pattern in (
+        r"\b(?:красн|син|черн|бел|желт|голуб|пурпурн)\w*",
+        r"\b(?:без|с)\s+чипом?",
+        r"\d+\s*стр\b",
+        r"\d+\s*[хx×]\s*\d+",
+        r"(?:исполнение|тип|модель)\s*[:№]?\s*[\w-]+",
+        r"\d+\s*(?:мм|квт|вт|см|мл)\b",
+    ):
+
+        def params(v, pattern=pattern):
+            return {
+                designation(t)
+                for t in re.findall(pattern, v["name"] + " " + v.get("spec", ""), re.I)
+            }
+
+        x, y = params(a), params(b)
+        if x and y and x != y:
+            return False
+    return True
+
+
 def key(k, value):
+    if k in ("article", "model", "name", "full"):
+        return designation(value)
     if k == "unit":
         return ens.unit_key(value)
     if k in ("qty", "price", "total"):
@@ -133,14 +228,18 @@ def rank(left, right):
         if a and b:
             if a & b:
                 return score
-            if score == 1:
+            if score <= 2:
                 return 0
+    if identifiers(left.get("name", "")) & identifiers(right.get("name", "")):
+        return 5
     return 0
 
 
 def compare(a, b):
     diffs = {}
     for k in LABELS.keys() & a.keys() & b.keys():
+        if k == "name" and equivalent(a, b):
+            continue
         x, y = key(k, a[k]), key(k, b[k])
         if x is None or y is None or x != y:
             diffs[k] = [a[k], b[k]]
@@ -254,6 +353,23 @@ def matrix(files, links=None, fixes=None, sets=None):
             )
             if parent:
                 used.add(parent)
+                ref = items[parent]["values"]
+                v = r["values"]
+                if (
+                    r["ocr"]
+                    and v.get("unit", "").casefold() in {"wt", "wт", "шt", "tut", "ш"}
+                    and ens.unit_key(ref.get("unit", "")) == "шт"
+                ):
+                    qty, price, total = (number(v.get(k, "")) for k in ("qty", "price", "total"))
+                    if (
+                        qty
+                        and price
+                        and qty * price == total
+                        and qty == number(ref.get("qty", ""))
+                        and "unit" not in r["original"]
+                    ):
+                        r["ocr_unit"] = v["unit"]
+                        v["unit"] = "шт"
             comparisons.append(
                 dict(
                     doc=doc,
@@ -299,13 +415,162 @@ FIELDS = {
     "2.1": ["okpd"],
     "5.7": ["qty", "unit", "price", "total", "name", "article", "model", "vat"],
     "6.6": ["name", "article", "model"],
-    "6.7": ["spec", "ntd", "model"],
+    "6.7": ["spec", "ntd", "model", "article", "code", "name"],
     "6.8": ["qty", "unit"],
-    "7.1": ["qty", "unit", "name", "spec"],
+    "7.1": ["qty", "unit", "name", "spec", "article", "model", "code", "ntd"],
     "7.2": ["qty", "unit", "name", "article", "model"],
     "7.4": ["price", "total", "unit", "qty"],
     "1.4": ["name", "unit", "qty"],
 }
+
+
+def check_method(res, matrix, files, draft):
+    # Не выводим метод из совпадения результата с минимумом или средним.
+    methods = set()
+    for f in files:
+        if f.role not in ("competition", "nmc"):
+            continue
+        for match in re.finditer(
+            r"(?i)(?:нмц|метод расч[её]та|формула расч[её]та)\s*(?:за единицу)?\s*(?:=|:|определяется как)\s*(минимальн(?:ое значение|ая цена)|минимум|средн(?:ее|яя) арифметическ\w*)",
+            f.text,
+        ):
+            methods.add("min" if match[1].casefold().startswith("мин") else "avg")
+            res.quotes.append(f.quote(match[0]))
+    if len(methods) != 1:
+        res.add(
+            "Формула НМЦ",
+            "insufficient",
+            "Не установлен единый способ расчёта НМЦ из цен КП. Совпадение итогов не подтверждает выбор формулы.",
+        )
+        return
+    ledger = [r for r in matrix["items"].values() if r["role"] == "competition"]
+    expected_count = sum(d["kind"] == "kp" for d in draft["docs"])
+    if not ledger or not expected_count:
+        res.add(
+            "Формула НМЦ",
+            "insufficient",
+            "Не найдены предложения и строки конкурентного листа для пересчёта.",
+        )
+        return
+    for row in ledger:
+        values = row["values"]
+        prices = [number(c) for c in row.get("offer_prices", [])]
+        stated = number(values.get("price", ""))
+        title = "НМЦ за единицу · " + values.get("name", "товар")[:70]
+        if len(prices) != expected_count or None in prices or stated is None:
+            res.add(
+                title, "insufficient", "Нет полного набора цен или НМЦ за единицу.", row["source"]
+            )
+            continue
+        calculated = min(prices) if "min" in methods else sum(prices) / len(prices)
+        method = "Минимум" if "min" in methods else "Среднее"
+        note = f"{method} цен — {calculated} руб., в листе — {stated} руб."
+        if calculated != calculated.quantize(Decimal("0.01")):
+            res.add(
+                title, "insufficient", note + " Не подтверждено правило округления.", row["source"]
+            )
+        else:
+            res.add(
+                title,
+                "ok" if calculated == stated else "insufficient" if row["ocr"] else "fail",
+                note,
+                row["source"],
+            )
+
+
+def arithmetic(res, matrix, docs, draft):
+    # Договор не является источником расчёта НМЦ. Проверку итогов листа
+    # выполняет customer_rules._arithmetic, здесь сверяем цены предложений.
+    prices = {}
+    items = matrix["items"]
+    for row in items.values():
+        if row["role"] not in ("kp", "nmc"):
+            continue
+        values = row["values"]
+        title = item_label(row, docs[row["doc"]], draft)
+        fields = {k: number(values.get(k, "")) for k in ("qty", "price", "total")}
+        missing = [LABELS[k] for k, n in fields.items() if n is None]
+        if missing:
+            res.add(
+                title,
+                "insufficient",
+                "Для пересчёта не извлечено — " + ", ".join(missing) + ".",
+                row["source"],
+            )
+            continue
+        qty, price, total = fields.values()
+        expected = qty * price
+        status = (
+            "ok"
+            if expected == total
+            else "insufficient"
+            if row["ocr"] or abs(expected - total) <= Decimal("0.01")
+            else "fail"
+        )
+        message = f"{qty} × {price} = {expected} руб."
+        if expected != total:
+            message += f" В документе {total} руб., разница {total - expected} руб."
+            if row["ocr"]:
+                message = "Числа со скана не сходятся. Возможна ошибка распознавания. " + message
+        res.add(title, status, message, row["source"])
+        if status == "ok" and row["role"] == "kp":
+            prices[row["id"]] = number(values.get("gross_price", "")) or price
+    offers = {d["id"] for d in docs.values() if d["kind"] == "kp"}
+    for base in matrix["base"]:
+        tied = [
+            items[line["item"]]
+            for line in matrix["comparisons"]
+            if line["base"] == base and line["item"]
+        ]
+        tied.append(items[base])
+        ledger = [r for r in tied if r["role"] == "competition"]
+        matched = [r for r in tied if r["id"] in prices]
+        quoted = [prices[r["id"]] for r in matched]
+        cells = ledger[0].get("offer_prices", []) if len(ledger) == 1 else []
+        title = "Цены КП · " + items[base]["values"].get("name", "товар")[:75]
+        if not cells or not offers or {r["doc"] for r in matched} != offers:
+            res.add(
+                title,
+                "insufficient",
+                f"Связано цен КП — {len(quoted)} из {len(offers)}. В строке конкурентного листа извлечено цен — {len(cells)}.",
+                items[base]["source"],
+            )
+            continue
+        equal = Counter(quoted) == Counter(number(c) for c in cells)
+        res.add(
+            title,
+            "ok" if equal else "insufficient",
+            ("Наборы цен совпадают — " if equal else "КП — ")
+            + ", ".join(
+                format(v, ".2f") if v == v.quantize(Decimal("0.01")) else str(v)
+                for v in sorted(quoted)
+            )
+            + " руб."
+            + (
+                ""
+                if equal
+                else " Конкурентный лист — "
+                + ", ".join(cells)
+                + " руб. Нужно проверить налоги и доставку."
+            ),
+            ledger[0]["source"],
+        )
+
+
+def item_label(row, doc, draft):
+    values = row["values"]
+    title = values.get("name") or values.get("full") or values.get("code") or ""
+    number = values.get("number", str(row["row"])).rstrip(".")
+    role = draft["roles"].get(doc["role"], "Документ")
+    origin = doc.get("number") or ""
+    page = row["source"].get("page")
+    if doc.get("id") and row["doc"] != doc["id"]:
+        return f"{role}{' № ' + origin if origin else ''} · строка {number} спецификации · {title[:85]}"
+    return (
+        f"{role}{' № ' + origin if origin else ''} · строка {number}"
+        + (f" · стр. {page}" if page else "")
+        + (" · " + title[:85] if title else "")
+    )
 
 
 def contribute(ctx, res, code):
@@ -338,27 +603,11 @@ def contribute(ctx, res, code):
             message + (" · уточните учёт НДС" if not vat else ""),
         )
     if code == "6.9":
-        for row in items.values():
-            v = row["values"]
-            if row["role"] not in ("competition", "nmc", "kp", "contract"):
-                continue
-            a, b, c = [number(v.get(k, "")) for k in ("qty", "price", "total")]
-            if a is None or b is None or c is None:
-                res.add(
-                    "Арифметика строки",
-                    "insufficient",
-                    "Нет однозначной тройки количество, цена и сумма.",
-                    row["source"],
-                )
-            else:
-                res.add(
-                    "Арифметика строки",
-                    "ok" if a * b == c else "clarify",
-                    f"{a} × {b} = {a * b}, в документе {c}. Проверьте НДС и округление.",
-                    row["source"],
-                )
+        arithmetic(res, m, docs, draft)
+        check_method(res, m, ctx.files, draft)
     if code in FIELDS:
         seen = 0
+        coverage = {}
         for line in m["comparisons"]:
             doc = docs[line["doc"]]
             if code in ("5.7", "7.4") and (doc["kind"] != "kp" or doc["inn"] != draft["selected"]):
@@ -374,11 +623,40 @@ def contribute(ctx, res, code):
                 res.add(
                     "Групповая связь вручную",
                     "manual",
-                    line["issue"] + " · " + ", ".join(line["group"]),
+                    line["issue"]
+                    + " · "
+                    + ", ".join(
+                        items[k]["values"].get("name", "строка " + str(items[k]["row"]))
+                        for k in line["group"]
+                    ),
                 )
                 continue
             base = items.get(line["base"])
             row = items.get(line["item"])
+            info = coverage.setdefault(
+                doc["id"],
+                dict(
+                    title=draft["roles"][doc["role"]]
+                    + " · "
+                    + (
+                        row["source"]["file"]
+                        if row
+                        else next(
+                            (f.name for f in getattr(ctx, "files", []) if f.id == doc["file"]),
+                            "документ",
+                        )
+                    )
+                    + " · стр. "
+                    + str(doc["page"]),
+                    matched=0,
+                    total=len(m["base"]),
+                    extra=0,
+                ),
+            )
+            if base and row:
+                info["matched"] += 1
+            elif row:
+                info["extra"] += 1
             status = "insufficient"
             note = line["issue"]
             if base and row:
@@ -392,27 +670,48 @@ def contribute(ctx, res, code):
                     "5.7": {"qty", "unit", "price"},
                     "7.4": {"price", "qty"},
                     "6.8": {"qty", "unit"},
-                    "6.7": {"spec"},
                     "6.6": {"name"},
                 }
                 sufficient = fields and required.get(code, set()) <= fields
+                fallback = code == "6.7" and not fields.intersection({"spec", "ntd"})
+                if fallback:
+                    sufficient = bool(fields.intersection({"article", "code", "model", "name"}))
                 status = "clarify" if changes else "ok" if sufficient else "insufficient"
                 note = ", ".join(changes) or (
                     "Совпадают поля " + ", ".join(LABELS[k] for k in sorted(fields))
                     if sufficient
-                    else "Недостаточно общих полей"
+                    else "Не удалось сравнить — "
+                    + ", ".join(
+                        LABELS[k] for k in sorted(required.get(code, set(FIELDS[code])) - fields)
+                    )
                 )
+                if (
+                    status == "ok"
+                    and "name" in fields
+                    and designation(base["values"]["name"]) != designation(row["values"]["name"])
+                ):
+                    note = "Названия различаются по написанию. Совпадают назначение и обозначение изделия."
+                if status == "ok" and fallback:
+                    note = (
+                        "Общей графы характеристик нет. Сопоставлено по полям — "
+                        + ", ".join(LABELS[k] for k in sorted(fields))
+                        + "."
+                    )
+                if status == "ok" and row.get("ocr_unit") and "unit" in fields:
+                    note += " · единица измерения восстановлена по количеству и сумме строки"
                 if line["manual"] or base["original"] or row["original"]:
                     note += " · ручная сверка"
             for ref in (base, row):
                 if ref and ref["source"] not in res.quotes:
                     res.quotes.append(ref["source"])
             res.add(
-                "Позиция " + str(line["base"] or line["item"]) + " · " + doc["role"],
+                item_label(row or base, doc, draft),
                 status,
                 note,
                 (row or base)["source"],
             )
+        if coverage:
+            res.values["coverage"] = list(coverage.values())
         if not seen:
             res.add("Матрица позиций", "insufficient", "Нет сопоставимых строк документов.")
     relevant = {
@@ -479,7 +778,7 @@ async def check_ens(ctx, res):
         if values.get("full"):
             expected = result["reference"].get("full")
             res.add(
-                "Полное наименование ЕНС · " + r["id"],
+                "Полное наименование ЕНС · " + f.name + " · строка " + str(r["row"]),
                 "ok" if expected and sq(expected) == sq(values["full"]) else "insufficient",
                 f"{values['full']} / {expected or 'нет однозначной записи'}",
                 r["source"],
@@ -500,8 +799,25 @@ def scan_rows(f):
         r"(?<!\d)(?P<number>\d{1,4})[ \t\[|]+(?P<name>(?![^\n]{0,80}Количество\s+Цена\s+Сумма)[^\n]{1,90}?(?P<article>\d{3}\s?\d-\d{4})[^\n]{0,80}?)\s+(?:(?P<qty>\d+)[\s|]+(?P<unit>[A-Za-zА-Яа-я.]{1,5})|(?P<unit2>шт\.?|кг|м)\s+(?P<qty2>\d+))\s+(?P<price>\d+[.,]\d\d)\s+(?P<total>\d[\d ]*[.,]\d\d)",
         re.I,
     )
-    for i, match in enumerate(pattern.finditer(f.text), 1):
+    matches = list(pattern.finditer(f.text))
+    for i, match in enumerate(matches, 1):
         v = {k.rstrip("2"): value for k, value in match.groupdict().items() if value}
+        # Приводим к цене с НДС только при явном начислении сверх суммы,
+        # проверенном по двум итогам однострочного счёта.
+        if len(matches) == 1:
+            footer = f.text[match.end() :]
+            tax = re.search(
+                r"(?<!числе )НДС\s*\(?(\d{1,2})%\)?\s*:\s*([\d ]+[.,]\d{2})", footer, re.I
+            )
+            gross = re.search(
+                r"(?:итого с НДС|сумма сч[её]та)\s*:\s*([\d ]+[.,]\d{2})", footer, re.I
+            )
+            total = number(v["total"])
+            if tax and gross and total and number(v["price"]):
+                rate = Decimal(tax[1]) / 100
+                if total * rate == number(tax[2]) and total * (1 + rate) == number(gross[1]):
+                    v["gross_price"] = str(number(v["price"]) * (1 + rate))
+                    v["vat"] = tax[1] + "%"
         yield dict(
             id=f"{f.logical_id}:0:{i}",
             doc=f.logical_id,
@@ -509,6 +825,33 @@ def scan_rows(f):
             table=0,
             row=i,
             values=v,
+            source=f.quote(match[0], len(match[0]) + 20),
+            ocr=f.scanned,
+            winner=f.is_winner,
+            original={},
+        )
+
+    if matches:
+        return
+    # Скан таблицы без отдельной колонки единиц. Не приписываем штуки
+    # документу, если их нет в шапке.
+    unit = re.search(r"(?im)^.{0,50}наименование[^\n]{0,100}\b(шт|кг|мм)\b", f.text)
+    price_pattern = re.compile(
+        r"(?m)^[ \t]*(\d{1,4})[ _|.\[\t']+([А-Яа-яёЁA-Za-z][^\n]{3,195}?)"
+        r"[ \t|]+(\d{1,5}),?[ \t]+(\d+(?: \d{3})*[.,]\d{2})[ \t]+(\d+(?: \d{3})*[.,]\d{2})(?!\d)"
+    )
+    for i, match in enumerate(price_pattern.finditer(f.text), 1):
+        ordinal, name, qty, price, total = match.groups()
+        values = dict(number=ordinal, name=name.strip(), qty=qty, price=price, total=total)
+        if unit:
+            values["unit"] = unit[1]
+        yield dict(
+            id=f"{f.logical_id}:0:{i}",
+            doc=f.logical_id,
+            role=f.role,
+            table=0,
+            row=i,
+            values=values,
             source=f.quote(match[0], len(match[0]) + 20),
             ocr=f.scanned,
             winner=f.is_winner,

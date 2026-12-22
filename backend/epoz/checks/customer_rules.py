@@ -1070,7 +1070,7 @@ def _arithmetic_footer(competition: FileData, row_count: int) -> tuple[list[str]
     values = re.findall(r"(?<!\d)\d[\d \u00a0]*[.,]\d{2}(?!\d)", footer[1].split("Условия")[0])
     if len(values) < 2:
         return None
-    for table in competition.tables:
+    for start, table in enumerate(competition.tables):
         suppliers = []
         columns = ()
         for row in table[:5]:
@@ -1080,7 +1080,9 @@ def _arithmetic_footer(competition: FileData, row_count: int) -> tuple[list[str]
                     for pattern in (r"кол-?во|количеств", r"^общаястоимость")
                 )
             if not suppliers:
-                suppliers = [i for i, cell in enumerate(row) if _match(r"^посредник.*цена", cell)]
+                suppliers = [
+                    i for i, cell in enumerate(row) if _match(r"^посредник.*(?:цена|ндс)", cell)
+                ]
             if -1 not in columns and suppliers:
                 break
         if not suppliers or -1 in columns or len(values) != len(suppliers) + 1:
@@ -1088,7 +1090,12 @@ def _arithmetic_footer(competition: FileData, row_count: int) -> tuple[list[str]
         quantity_col, total_col = columns
         if any(col >= total_col for col in suppliers):
             continue
-        rows = [row for row in table if _ordinal(row) is not None and len(row) > total_col]
+        rows = [
+            row
+            for part in competition.tables[start:]
+            for row in part
+            if len(row) == len(table[0]) and _ordinal(row) is not None and len(row) > total_col
+        ]
         if len(rows) != row_count:
             continue
         sums = []
@@ -1170,13 +1177,31 @@ def _arithmetic(res: Res, competition: FileData | None) -> None:
             INSUFFICIENT,
             "Не извлечены полный ряд нумерованных позиций и единственный итог из колонки общей стоимости.",
         )
-    res.add(
-        "Полнота расчёта",
-        INSUFFICIENT,
-        "Для полной проверки нужны исходные цены КП и применимая формула НМЦ, правила доставки, налогов и округления."
-        if rows
-        else "Не извлечены связанные количество, цена НМЦ за единицу и общая стоимость строки.",
-    )
+    if not rows:
+        res.add(
+            "Исходные значения",
+            INSUFFICIENT,
+            "В конкурентном листе не найдены строки с количеством, НМЦ за единицу и стоимостью.",
+        )
+    elif competition:
+        text = norm_ws(competition.text)
+        if _match(r"ТЗР включен|с уч[её]том доставки", text):
+            res.add(
+                "Доставка",
+                OK,
+                "В конкурентном листе указано включение транспортных расходов в цену.",
+                _evidence(res, competition, "ТЗР включено"),
+            )
+        elif not _match(r"самовывоз", text):
+            res.add(
+                "Доставка", INSUFFICIENT, "Не подтверждено, включены ли расходы на доставку в НМЦ."
+            )
+        if not _match(r"[сc] НДС|без НДС|НДС не облагается", text):
+            res.add(
+                "Налоги", INSUFFICIENT, "Не указан порядок учёта НДС в ценах конкурентного листа."
+            )
+        if not competition.logical_id:
+            res.add("Формула НМЦ", INSUFFICIENT, "Способ расчёта НМЦ по ценам КП не подтверждён.")
 
 
 UNAVAILABLE = {
@@ -2921,7 +2946,8 @@ async def evaluate(ctx: Ctx, code: str) -> Res:
         if code == "7.1":
             subject_matches = _compare_subject(res, conditions, contract)
             _compare_quantity(res, conditions, contract, subject_matches)
-            _compare_ledger_specification(res, conditions, competition, contract)
+            if not (contract and contract.logical_id and competition):
+                _compare_ledger_specification(res, conditions, competition, contract)
     elif code in {"5.7", "7.4"}:
         await _winner_comparison(ctx, res, contract, note, conditions)
     elif code in {"1.4", "6.4", "6.5"}:
@@ -3004,14 +3030,21 @@ def _compare_subject(res: Res, conditions: FileData | None, contract: FileData |
     group = next((w for w in words if w not in {"поставка", "закупка", "приобретение"}), "")
     key = group[:3] if len(group) <= 4 else group[:4]
     codes = re.findall(r"(?:[а-яёa-z]+-)?\d+-\d+|[а-яёa-z]+-\d+", subject)
-    if not key or any(
-        key not in row[0].casefold() or any(code not in row[0].casefold() for code in codes)
+    unmatched = [
+        row[0]
         for row in rows
-    ):
+        if not key
+        or key not in row[0].casefold()
+        or any(code not in row[0].casefold() for code in codes)
+    ]
+    if unmatched:
         res.add(
             "Предмет и спецификация",
             INSUFFICIENT,
-            "Требуется предметная сверка обобщённого названия и каждой позиции спецификации.",
+            f"Предмет «{source[1]}» не удалось связать со строками спецификации ({len(unmatched)} из {len(rows)}). "
+            + "Примеры — "
+            + ", ".join(label[:80] for label in unmatched[:3])
+            + ".",
         )
         return False
     for (name,) in rows:
