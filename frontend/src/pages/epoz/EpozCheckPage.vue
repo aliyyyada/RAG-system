@@ -44,14 +44,15 @@ let timer: number | undefined
 const STATUS = {
   ok: { cls: 'b-ok', text: 'Соответствует', icon: '✓' },
   fail: { cls: 'b-danger', text: 'Не соответствует', icon: '✕' },
-  warn: { cls: 'b-warn', text: 'Требует внимания', icon: '!' },
-  manual: { cls: 'b-info', text: 'Нужна ручная проверка', icon: '?' },
-  clarify: { cls: 'b-info', text: 'Запросить уточнение', icon: '?' },
   insufficient: { cls: 'b-info', text: 'Недостаточно данных', icon: '?' },
   not_required: { cls: 'b-neutral', text: 'Не требуется', icon: '–' },
   none: { cls: 'b-neutral', text: 'Ожидает', icon: '…' },
 } as const
-const st = (s: CheckStatus | null) => STATUS[s ?? 'none']
+function visibleStatus(s: CheckStatus | null) {
+  if (s === 'warn' || s === 'clarify' || s === 'manual') return 'insufficient'
+  return s ?? 'none'
+}
+const st = (s: CheckStatus | null) => STATUS[visibleStatus(s)]
 
 const active = computed(() => run.value?.status === 'queued' || run.value?.status === 'running')
 const percent = computed(() => {
@@ -190,7 +191,7 @@ async function clear() {
 const blocks = computed(() => {
   const out: { block: number; title: string; items: CheckResult[] }[] = []
   for (const r of run.value?.results ?? []) {
-    if (filterStatus.value && (r.status ?? 'none') !== filterStatus.value) continue
+    if (filterStatus.value && visibleStatus(r.status) !== filterStatus.value) continue
     let b = out.find((x) => x.block === r.block)
     if (!b) out.push((b = { block: r.block, title: r.block_title, items: [] }))
     b.items.push(r)
@@ -204,18 +205,31 @@ function filterBy(status: string) {
 }
 const reportCounts = computed(() => Object.keys(STATUS).map(key => {
   const status = key as keyof typeof STATUS
-  return { status, count: run.value?.results.filter(r => (r.status ?? 'none') === status).length ?? 0 }
+  return { status, count: run.value?.results.filter(r => visibleStatus(r.status) === status).length ?? 0 }
 }).filter(entry => entry.status !== 'none' || entry.count))
 const requirementText = (result: CheckResult) =>
   result.description.replace(/^Инструкция «Проверка\(1\)\.docx», п\. [\d.]+\. /u, '')
 const resultSummary = (result: CheckResult) => {
-  const relevant = result.status === 'fail'
-    ? result.items.filter(item => item.status === 'fail')
-    : result.items.filter(item => ['insufficient', 'clarify', 'manual'].includes(item.status))
-  if (!['fail', 'insufficient', 'clarify', 'manual'].includes(result.status ?? '') || !relevant.length)
-    return result.summary
-  const summary = relevant.slice(0, 2).map(item => item.note || item.label).join(' ')
-  return summary.length > 360 ? summary.slice(0, 359).trimEnd() + '…' : summary
+  const status = visibleStatus(result.status)
+  if (result.values.coverage || (status !== 'fail' && status !== 'insufficient')) return result.summary
+  const issues = result.items.filter(item => visibleStatus(item.status) === status)
+  if (!issues.length) return result.summary
+  const reasons = [...new Set(issues.map(item => item.note || item.label))]
+  const summary = (issues.length > 2 ? `Замечаний — ${issues.length}. ` : '') + reasons.slice(0, 2).join(' ')
+  return summary.length > 300 ? summary.slice(0, 297).trimEnd() + '…' : summary
+}
+function detailGroups(result: CheckResult) {
+  const groups = new Map<string, CheckResult['items']>()
+  for (const [index, item] of result.items.entries()) {
+    const status = visibleStatus(item.status)
+    const row = item.label.includes(' · строка ') || item.label.startsWith('Цены КП · ')
+    const reason = item.note?.includes('→') ? 'Расхождения по полям' : item.note
+    const key = row ? status + ':' + (status === 'ok' ? '' : reason || item.label) : String(index)
+    const list = groups.get(key) ?? []
+    list.push(item)
+    groups.set(key, list)
+  }
+  return [...groups.values()].map(items => ({ items, first: items[0]!, same: items.every(i => i.note === items[0]?.note) }))
 }
 const winnerLabel = computed(() => {
   const current = run.value
@@ -343,7 +357,6 @@ async function exportReport(id: number) {
             <div v-if="run.params.procurement_basis"><dt class="muted">Основание</dt><dd>{{ run.params.procurement_basis }}</dd></div>
           </dl>
           <div class="report-counts" aria-label="Итоги по статусам">
-            <button type="button" class="badge b-neutral" :aria-pressed="!filterStatus" @click="filterBy('')">Все · {{ run.results.length }}</button>
             <button v-for="{ status, count } in reportCounts" :key="status" type="button" class="badge" :class="STATUS[status].cls"
               :aria-pressed="filterStatus === status" :disabled="!count" @click="filterBy(status)">
               {{ count }} {{ STATUS[status].text }}
@@ -362,16 +375,21 @@ async function exportReport(id: number) {
                 </button>
                 <div v-if="selectedResult?.code === r.code" class="crit-b small">
                   <p v-if="r.description"><b>Требование.</b> {{ requirementText(r) }}</p>
-                  <details v-if="r.items.length || r.epoz.length" class="rule-details">
+                  <details v-if="r.items.length" class="rule-details">
                     <summary>Детали проверки</summary>
-                    <ul v-if="r.items.length">
-                      <li v-for="(item, index) in r.items" :key="index">
-                        <b>{{ item.label }}</b> <span class="badge detail-status" :class="st(item.status).cls">{{ st(item.status).text }}</span><template v-if="item.note">. {{ item.note }}</template>
-                      </li>
-                    </ul>
-                    <ul v-if="r.epoz.length">
-                      <li v-for="ref in r.epoz" :key="ref.part + ref.label">
-                        {{ ref.part_title }}, п. {{ ref.label }}. {{ ref.text }}
+                    <ul>
+                      <li v-for="({ first, items, same }, index) in detailGroups(r)" :key="index">
+                        <template v-if="items.length === 1">
+                          <b>{{ first.label }}</b> <span class="badge detail-status" :class="st(first.status).cls">{{ st(first.status).text }}</span>
+                          <div v-if="first.note">{{ first.note }}</div>
+                        </template>
+                        <details v-else>
+                          <summary>
+                            <span class="badge detail-status" :class="st(first.status).cls">{{ st(first.status).text }}</span>
+                            Строк — {{ items.length }}<template v-if="first.status !== 'ok'"> · {{ same ? first.note : 'Расхождения по полям' }}</template>
+                          </summary>
+                          <ul><li v-for="(item, i) in items" :key="i">{{ item.label }}<div v-if="first.status === 'ok' || !same">{{ item.note }}</div></li></ul>
+                        </details>
                       </li>
                     </ul>
                   </details>

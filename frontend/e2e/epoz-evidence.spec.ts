@@ -27,7 +27,12 @@ test('ЕПоЗ переключает документы с выделенным
       }, { code: '7.5', block: 7, block_title: 'Сверка', title: 'Полнота', status: 'ok',
         summary: 'Документы в наличии', description: 'Проверить наличие документов',
         items: [], quotes: [], epoz: [], values: {},
-      }],
+      }, ...['warn', 'manual', 'clarify'].map((status,i) => ({
+        code: '4.'+(7-i), block: 4, block_title: 'Проверка', title: 'Источники', status,
+        description: 'Проверка документа', summary: 'Нет данных',
+        items: Array.from({length: 35}, (_,k) => ({label: 'Счёт · строка '+(k+1),status,note:'Нет цены'})),
+        quotes: [], values: {}, epoz:[{part_title:'Положение',label:'19.2',text:'Большая нормативная цитата'}],
+      }))],
     } },
   }))
   for (const [i, quote] of quotes.entries()) {
@@ -44,6 +49,17 @@ test('ЕПоЗ переключает документы с выделенным
   await expect(page.getByTestId('check-result')).toContainText('Единственный поставщик')
   await expect(page.getByTestId('check-result')).toContainText('ООО Тест')
   await expect(page.getByTestId('crit-7.5')).toBeVisible()
+  const panel = page.getByTestId('check-result')
+  await expect(panel.getByRole('button', {name: /Все ·|Требует внимания|Нужна ручная|Запросить уточнение/})).toHaveCount(0)
+  await panel.getByRole('button',{name:'3 Недостаточно данных'}).click()
+  await expect(page.getByTestId('crit-7.5')).toHaveCount(0)
+  const rule = page.getByTestId('crit-4.7')
+  await rule.getByRole('button').click()
+  await rule.getByText('Детали проверки').click()
+  await expect(rule.getByText(/Строк — 35/)).toBeVisible()
+  await expect(rule).not.toContainText('Большая нормативная цитата')
+  await rule.getByText(/Строк — 35/).click()
+  await expect(rule.getByText('Счёт · строка 35',{exact:true})).toBeVisible()
   const filter = page.getByRole('button', { name: '1 Не соответствует', exact: true })
   await filter.click()
   await expect(filter).toHaveAttribute('aria-pressed','true')

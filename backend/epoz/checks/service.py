@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -153,6 +154,48 @@ def _file_summary(cf: CheckFile) -> dict[str, Any]:
     return out
 
 
+def report_status(status):
+    return "insufficient" if status in ("warn", "manual", "clarify") else status
+
+
+def present_result(result, draft):
+    """Показываем сохранённые результаты в новом формате без изменения истории."""
+    from epoz.checks.positions import item_label
+
+    def human_label(match):
+        row = draft["matrix"]["items"].get(match[1])
+        role = match[2]
+        if not row:
+            return draft["roles"].get(role, "Строка документа")
+        return item_label(row, {"role": role}, draft)
+
+    pattern = r"Позиция (\d+:\d+:\d+:\d+) · (\w+)"
+    result["status"] = report_status(result["status"])
+    result["items"] = [
+        {
+            **i,
+            "status": report_status(i["status"]),
+            "label": re.sub(pattern, human_label, i["label"]),
+        }
+        for i in result["items"]
+    ]
+    summary = re.sub(pattern, human_label, result["summary"])
+    issues = [i for i in result["items"] if i["status"] == result["status"]]
+    if result["status"] in ("insufficient", "fail") and issues:
+        reasons = list(dict.fromkeys(i.get("note") or i["label"] for i in issues))
+        summary = " ".join(reasons[:2])
+        if len(issues) > 2:
+            summary = f"Замечаний — {len(issues)}. " + summary
+    coverage = result.get("values", {}).get("coverage", [])
+    if result["status"] == "insufficient" and any(
+        v["matched"] < v["total"] or v["extra"] for v in coverage
+    ):
+        summary = "Не все строки удалось связать со спецификацией. " + " ".join(
+            f"{v['title']} — {v['matched']} из {v['total']}." for v in coverage[:3]
+        )
+    result["summary"] = summary if len(summary) <= 300 else summary[:297].rstrip() + "…"
+
+
 async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
     criteria = await ensure_criteria(session, (run.params or {}).get("profile"))
     files = list(
@@ -179,7 +222,6 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
         if not c.enabled:
             continue
         r = results.get(c.id)
-        counts[r.status if r else "pending"] += 1
         d = (r.details or {}) if r else {}
         out_results.append(
             {
@@ -200,6 +242,10 @@ async def serialize_run(session: AsyncSession, run: CheckRun) -> dict[str, Any]:
                 "ms": r.ms if r else None,
             }
         )
+        result = out_results[-1]
+        if run.params.get("draft"):
+            present_result(result, run.params["draft"])
+        counts[result["status"] or "pending"] += 1
     edition = await loader.get_active(session)
     external = {}
     draft = run.params.get("draft")

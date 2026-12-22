@@ -11,9 +11,9 @@ from openpyxl.styles import Alignment, Font, PatternFill
 STATUSES = {
     "ok": "Соответствует",
     "fail": "Не соответствует",
-    "warn": "Требует внимания",
-    "manual": "Ручная проверка",
-    "clarify": "Запросить уточнение",
+    "warn": "Недостаточно данных",
+    "manual": "Недостаточно данных",
+    "clarify": "Недостаточно данных",
     "insufficient": "Недостаточно данных",
     "not_required": "Не требуется",
 }
@@ -73,9 +73,7 @@ def build_report(run: dict[str, Any]) -> bytes:
     source_count = 1
     for result in run["results"]:
         code, title = result["code"], result["title"]
-        requirement = "\n".join(
-            f"{ref['part_title']}, {ref['label']}: {ref['text']}" for ref in result["epoz"]
-        )
+        requirement = "\n".join(f"{ref['part_title']}, п. {ref['label']}" for ref in result["epoz"])
         append(
             report,
             (
@@ -127,6 +125,20 @@ def build_report(run: dict[str, Any]) -> bytes:
     draft = run.get("params", {}).get("draft")
     if draft:
         matrix = draft["matrix"]
+        docs = {d["id"]: d for d in draft["docs"]}
+        files = {f["id"]: f["name"] for f in run["files"]}
+
+        def document(doc_id):
+            d = docs[doc_id]
+            return f"{files[d['file']]} · стр. {d['page']}"
+
+        def row_name(key):
+            if not key:
+                return ""
+            row = matrix["items"][key]
+            values = row["values"]
+            return f"{document(row['doc'])} · строка {values.get('number', row['row'])} · {values.get('name', '')}"
+
         sheet = book.create_sheet("Позиции")
         sheet.freeze_panes = "B2"
         append(
@@ -152,7 +164,7 @@ def build_report(run: dict[str, Any]) -> bytes:
             append(
                 sheet,
                 (
-                    rid,
+                    row_name(rid),
                     src["file"],
                     src["page"],
                     row["table"],
@@ -168,9 +180,11 @@ def build_report(run: dict[str, Any]) -> bytes:
             append(
                 links,
                 (
-                    line["base"],
-                    line["doc"],
-                    ", ".join(line["group"]) if line.get("group") else line["item"],
+                    row_name(line["base"]),
+                    document(line["doc"]),
+                    ", ".join(map(row_name, line["group"]))
+                    if line.get("group")
+                    else row_name(line["item"]),
                     "Вручную" if line["manual"] else "Автоматически",
                     line["issue"] or describe(line["diff"]),
                 ),
@@ -178,15 +192,15 @@ def build_report(run: dict[str, Any]) -> bytes:
         review = book.create_sheet("Подготовка")
         append(
             review,
-            ("ID", "Файл", "Страницы", "Роль", "Подтверждена", "ИНН", "OCR сверен", "Суммы и НДС"),
+            ("№", "Файл", "Страницы", "Роль", "Подтверждена", "ИНН", "OCR сверен", "Суммы и НДС"),
             header=True,
         )
-        for d in draft["docs"]:
+        for ordinal, d in enumerate(draft["docs"], 1):
             name = next(f["name"] for f in run["files"] if f["id"] == d["file"])
             append(
                 review,
                 (
-                    d["id"],
+                    ordinal,
                     name,
                     f"{d['page']}–{d['last']}",
                     draft["roles"][d["role"]],
